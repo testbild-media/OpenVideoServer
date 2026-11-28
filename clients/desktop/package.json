@@ -1,6 +1,6 @@
 {
   "name": "@ovs/desktop",
-  "version": "0.3.14",
+  "version": "0.3.15",
   "private": true,
   "description": "OpenVideoServer desktop client: configuration, project editing, media ingest and Live Mode",
   "type": "module",

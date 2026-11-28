@@ -1,6 +1,6 @@
 {
   "name": "openvideoserver",
-  "version": "0.3.14",
+  "version": "0.3.15",
   "private": true,
   "description": "OpenVideoServer workspace root for the TypeScript packages",
   "workspaces": [
