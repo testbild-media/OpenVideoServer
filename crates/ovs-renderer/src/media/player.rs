@@ -28,6 +28,7 @@
 //! decode that runs long, not so far that a server with a full show cannot hold
 //! it.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
@@ -113,14 +114,27 @@ pub struct Player {
     ready: Vec<Frame>,
     /// The frame last handed to the render thread.
     held: Option<Frame>,
-    /// The frame handed over before `held`, kept only near either end.
+    /// The frames handed over before `held`, oldest first, kept only near
+    /// either end and never more than [`FRAMES_AHEAD`] of them.
     ///
-    /// Where a bounce turns, and what it asks for first after turning: the
-    /// frame shown just before the end one. Nothing ahead has it — the worker
-    /// was reading the other way — so without this the turn held a frame
-    /// every time (owner, 2026-11-08). Only near the ends, because one more
-    /// decoded frame a layer is a cost the middle of a clip has no use for.
-    previous: Option<Frame>,
+    /// Where a bounce turns, and what it asks for after turning: the frames
+    /// shown on the way to the end, in the other order. Nothing ahead has them
+    /// — the worker was reading the other way — so without any of them the
+    /// turn held a frame every time (owner, 2026-11-08).
+    ///
+    /// **Four, not one.** One was enough to stop the turn holding every time,
+    /// and left the worker a single frame to notice the turn, read the frame
+    /// already on the wall again and seek to the one after it. On the reference
+    /// server that missed about one turn in twenty-eight: his HAP Alpha logo
+    /// on a bounce, beside two H.265 layers and the preview, held 14 frames in
+    /// an hour, 13 of them in the second a turn happened in and the 14th the
+    /// second after, against 1.6 for chance (2026-11-17). Four is the margin
+    /// [`FRAMES_AHEAD`] already gives every other frame of a clip, so a turn
+    /// now has the same seventy milliseconds as the middle of it.
+    ///
+    /// Only near the ends, because frames kept a layer are a cost the middle
+    /// of a clip has no use for.
+    behind: VecDeque<Frame>,
     /// The index a late frame was last counted for.
     ///
     /// The render loop runs faster than any output presents — it sleeps at most
@@ -275,7 +289,7 @@ impl Player {
             worker: Some(worker),
             ready: Vec::new(),
             held: None,
-            previous: None,
+            behind: VecDeque::new(),
             missed: None,
             ahead,
             served: 0,
@@ -328,14 +342,10 @@ impl Player {
             return Some(frame);
         }
 
-        // The frame before the one on stage, asked for again: a bounce that
-        // has just turned.
-        if self
-            .previous
-            .as_ref()
-            .is_some_and(|previous| previous.index == index)
-        {
-            let frame = self.previous.clone()?;
+        // A frame shown on the way to an end, asked for again: a bounce that
+        // has turned.
+        if let Some(position) = self.behind.iter().position(|frame| frame.index == index) {
+            let frame = self.behind.remove(position)?;
             self.keep(frame.clone());
             self.missed = None;
             return Some(frame);
@@ -363,13 +373,28 @@ impl Player {
         self.held.clone()
     }
 
-    /// Puts a frame on stage, keeping the one before it if this is near an end.
+    /// Puts a frame on stage, keeping the ones before it near an end.
+    ///
+    /// Near an end is within [`FRAMES_AHEAD`] of the last frame or the first,
+    /// which is where the frames a turn will ask for again are. Anywhere else
+    /// nothing is kept, so the middle of a clip costs what it always did.
     fn keep(&mut self, frame: Frame) {
         let frame_count = self.length.frame_count.max(1);
-        let ahead = self.ahead;
-        let near_an_end = |index: u32| index < ahead || index + ahead >= frame_count;
-        let before = self.held.replace(frame);
-        self.previous = before.filter(|before| near_an_end(before.index));
+        let near_an_end =
+            |index: u32| index <= FRAMES_AHEAD || index + FRAMES_AHEAD + 1 >= frame_count;
+        // What goes on stage is `held` now, not a frame behind it. Left here,
+        // a second copy would take the place of one the way back still needs.
+        let index = frame.index;
+        self.behind.retain(|kept| kept.index != index);
+        match self.held.replace(frame) {
+            Some(before) if near_an_end(before.index) => {
+                if self.behind.len() >= FRAMES_AHEAD as usize {
+                    self.behind.pop_front();
+                }
+                self.behind.push_back(before);
+            }
+            _ => self.behind.clear(),
+        }
     }
 
     /// Returns what this player is doing.
@@ -918,6 +943,68 @@ mod tests {
             0,
             "a turn held the frame before it"
         );
+    }
+
+    #[test]
+    fn a_bounce_turns_round_through_a_read_that_runs_long() {
+        // What the reference server did with one frame kept: about one turn
+        // in twenty-eight held a frame (2026-11-17). Reading the other way is
+        // a seek, and a seek that runs long — a cold page, a busy core — left
+        // the worker one frame to notice the turn and get there in.
+        //
+        // Here a jump costs two passes and a step either way one millisecond.
+        // With one frame kept, the second frame after each turn is not ready;
+        // with four, the worker has caught up long before the kept ones run
+        // out.
+        const FRAMES: u32 = 40;
+        const PASS: Duration = Duration::from_millis(12);
+        struct Seeking {
+            inner: SyntheticSource,
+            last: Option<u32>,
+        }
+        impl FrameSource for Seeking {
+            fn length(&self) -> SourceLength {
+                self.inner.length()
+            }
+            fn frame(&mut self, index: u32) -> Result<Frame, MediaError> {
+                // Round the loop point is still a straight read, as it is
+                // for a file: the worker reads past the end into the start.
+                let straight = self.last.is_some_and(|last| {
+                    index == (last + 1) % FRAMES || index == (last + FRAMES - 1) % FRAMES
+                });
+                self.last = Some(index);
+                std::thread::sleep(if straight {
+                    Duration::from_millis(1)
+                } else {
+                    PASS * 2
+                });
+                self.inner.frame(index)
+            }
+        }
+
+        let mut player = Player::start(
+            MediaItemId::new(),
+            Box::new(Seeking {
+                inner: SyntheticSource::new(SizePx::new(8, 8), 1_600, FRAMES),
+                last: None,
+            }),
+        )
+        .expect("a player");
+        wait_for(&mut player, 0);
+        std::thread::sleep(Duration::from_millis(100));
+
+        let bounce = (0..FRAMES).chain((0..FRAMES - 1).rev()).chain(1..FRAMES);
+        let before = player.report().late;
+        let mut held = Vec::new();
+        for index in bounce {
+            match player.frame(index) {
+                Some(frame) if frame.index == index => {}
+                other => held.push((index, other.map(|frame| frame.index))),
+            }
+            std::thread::sleep(PASS);
+        }
+        assert!(held.is_empty(), "a turn held a frame: {held:?}");
+        assert_eq!(player.report().late - before, 0);
     }
 
     #[test]
