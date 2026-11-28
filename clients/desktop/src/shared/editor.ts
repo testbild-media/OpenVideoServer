@@ -245,7 +245,9 @@ export function mergedForSave(draft: Draft, server: Show): Show {
   // server's. A layer the editor made has none of the three yet, so it keeps
   // its own empty ones. Whether a layer is hidden from Live is the server's
   // too: an administrator's, by a request of its own, which no draft can
-  // change (and the server carries anyway).
+  // change (and the server carries anyway). So is which pieces show it: the
+  // routing matrix sets that by a request of its own, with the show on, and a
+  // draft read before the tick would otherwise put it back.
   merged.layers = merged.layers.map((layer) => {
     const live = server.layers.find((each) => each.id === layer.id);
     if (live === undefined) {
@@ -256,6 +258,11 @@ export function mergedForSave(draft: Draft, server: Show): Show {
       kept.hidden = true;
     } else {
       delete kept.hidden;
+    }
+    if (live.pieces === undefined) {
+      delete kept.pieces;
+    } else {
+      kept.pieces = live.pieces;
     }
     return kept;
   });

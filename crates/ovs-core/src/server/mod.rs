@@ -154,6 +154,11 @@ pub fn router(state: AppState) -> Router {
             "/shows/{show_id}/layers/{layer_id}/banks",
             put(show_edits::set_banks),
         )
+        // One row of the routing matrix: which pieces show a layer.
+        .route(
+            "/shows/{show_id}/layers/{layer_id}/pieces",
+            put(show_edits::set_pieces),
+        )
         // The mapping, while an operator watches the wall it is about.
         .route("/shows/{show_id}/mapping", put(show_edits::set_mapping))
         // An administrator locking an effect or a generator where it is.

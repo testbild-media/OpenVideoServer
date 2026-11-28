@@ -261,6 +261,9 @@ pub async fn save(
     // A client's copy of a show opened before there was one of each can
     // still carry the old numbers; it is stored as the modules now are.
     show.adopt_one_of_each();
+    // A piece deleted in the editor by a client that left the layers' routing
+    // naming it: dropped rather than refused, see `forget_missing_pieces`.
+    show.forget_missing_pieces();
 
     // **A show that is not loaded cannot be edited** (owner, 2026-09-24: "man
     // kann keine fremde show bearbeiten wenn eine andere show geladen ist").
@@ -377,6 +380,7 @@ pub async fn capture(
         })?;
     show.assign_missing_ids();
     show.adopt_one_of_each();
+    show.forget_missing_pieces();
 
     let updated_at = state.with_database(|database| database.save_show(&show))?;
 

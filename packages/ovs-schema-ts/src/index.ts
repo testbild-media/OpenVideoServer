@@ -179,13 +179,14 @@ export type {
 } from './reset-counters-request.js';
 export type {
   FixtureTarget,
+  PieceRouting,
+  PieceId,
   SlotControl,
   PlaybackDirection,
   PlaybackMode,
   SlotSync,
   CrossfaderCurve,
   OutputId,
-  PieceId,
   PieceSource,
   UploadCeiling,
   SaveShowRequest,
@@ -242,6 +243,9 @@ export type {
 export type {
   SetLayerHiddenRequest,
 } from './set-layer-hidden-request.js';
+export type {
+  SetLayerPiecesRequest,
+} from './set-layer-pieces-request.js';
 export type {
   LockTarget,
   SetLockRequest,

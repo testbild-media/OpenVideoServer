@@ -866,6 +866,52 @@ describe('saving a document somebody else has been editing', () => {
     expect(sending.layers[0]?.banks).toBe(2);
   });
 
+  it('keeps which pieces show a layer, set by the matrix while the editor was open', () => {
+    // A layer put on one wall from the matrix, with the show on, while
+    // somebody renamed it in Settings from a copy read before the tick.
+    const opened = show({ layers: [layerWithSlots('Layer 1', 'L1')] });
+    const draft = openDraft(opened);
+    const renamed = {
+      ...draft,
+      show: { ...opened, layers: [{ ...opened.layers[0]!, name: 'Name' }] },
+    };
+
+    const onTheServer = show({
+      id: opened.id,
+      created_at: opened.created_at,
+      layers: [
+        { ...layerWithSlots('Layer 1', 'L1'), pieces: { kind: 'only', pieces: ['PIECE3'] } },
+      ],
+    });
+
+    const sending = mergedForSave(renamed, onTheServer);
+
+    expect(sending.layers[0]?.name).toBe('Name');
+    expect(sending.layers[0]?.pieces).toEqual({ kind: 'only', pieces: ['PIECE3'] });
+
+    // And back to every piece on the server is every piece in what is sent,
+    // not the draft's stale list.
+    const routedDraft = {
+      ...draft,
+      show: {
+        ...opened,
+        layers: [
+          {
+            ...opened.layers[0]!,
+            name: 'Name',
+            pieces: { kind: 'only' as const, pieces: ['PIECE3'] },
+          },
+        ],
+      },
+    };
+    const everywhere = mergedForSave(routedDraft, show({
+      id: opened.id,
+      created_at: opened.created_at,
+      layers: [layerWithSlots('Layer 1', 'L1')],
+    }));
+    expect(everywhere.layers[0]?.pieces).toBeUndefined();
+  });
+
   it('takes a section the editor never touched from the server', () => {
     // Somebody patched a fixture from another window. A save from here is not
     // an instruction to undo it.

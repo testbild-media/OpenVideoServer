@@ -8,7 +8,7 @@
 //! additive: a field may be added, never removed or repurposed.
 
 use ovs_types::config::{
-    ConnectorRole, DmxProtocols, ParameterMap, Route, Show, SourceRef, StartupPolicy,
+    ConnectorRole, DmxProtocols, ParameterMap, PieceRouting, Route, Show, SourceRef, StartupPolicy,
 };
 use ovs_types::geometry::{FrameRate, SizePx, Transform2D};
 use ovs_types::id::{AccountId, EffectInstanceId, LayerId, MediaItemId, OutputId, ShowId};
@@ -557,6 +557,16 @@ pub struct SetLockRequest {
 pub struct SetLayerHiddenRequest {
     /// Hidden, or not.
     pub hidden: bool,
+}
+
+/// Sets which pieces show a layer: one row of the routing matrix.
+///
+/// Its own request, like a bank or a mapping, because it is set with the show
+/// on and watched on the walls: sending the whole show would reload it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SetLayerPiecesRequest {
+    /// Every piece, or these and no others.
+    pub pieces: PieceRouting,
 }
 
 /// Result of locking or unlocking.

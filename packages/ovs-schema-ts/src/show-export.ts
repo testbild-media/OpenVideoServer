@@ -93,6 +93,28 @@ export type ParameterValue =
       value: string;
     };
 /**
+ * Which pieces show a layer: its row of the routing matrix.
+ *
+ * The owner, 2026-11-28: "eigentlich müsste man eine Art Routing Matrix haben für jeden Layer und jedes Piece … Background A/B gehen auf alle, Layer Name geht nur auf Piece 3, Effekt Layer 1 geht nur auf Piece 1/2". So each wall can carry different content while the pieces keep taking their own rectangle of the one composition: this says *whether* a layer is in a piece's picture, never *where* — where is the layer's transform and the piece's rectangle, as before.
+ *
+ * Every piece by default, which is what every layer did before this existed, and which takes in a piece added later: a background meant for every wall should not go dark on the one added tomorrow. A layer given a list keeps to it, and a piece added later is not on it.
+ */
+export type PieceRouting =
+  | {
+      kind: 'every';
+    }
+  | {
+      kind: 'only';
+      /**
+       * The pieces, by identity. One the show no longer has is dropped when the show is stored ([`crate::config::Show::forget_missing_pieces`]).
+       */
+      pieces: PieceId[];
+    };
+/**
+ * PieceId (ULID, 26 characters)
+ */
+export type PieceId = string;
+/**
  * Which bus a layer feeds.
  *
  * Exactly one of three, never a blend of them. `A` and `B` feed the global crossfader; `M` bypasses it and goes straight to the master path.
@@ -199,10 +221,6 @@ export type CrossfaderCurve = 'linear' | 'equal_power';
  * OutputId (ULID, 26 characters)
  */
 export type OutputId = string;
-/**
- * PieceId (ULID, 26 characters)
- */
-export type PieceId = string;
 /**
  * Which picture a piece takes its rectangle out of.
  *
@@ -509,6 +527,12 @@ export interface Layer {
    * Composite order; lower values composite first, so higher values are on top.
    */
   order: number;
+  /**
+   * Which pieces show this layer: its row of the routing matrix.
+   *
+   * Absent from a document written before the matrix existed, which reads as every piece — what every layer did then.
+   */
+  pieces?: PieceRouting;
   /**
    * Which bus this layer feeds.
    */

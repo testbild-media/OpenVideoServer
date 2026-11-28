@@ -15,12 +15,12 @@ use ovs_db::Database;
 use ovs_proto::http::{
     AddEffectRequest, AddEffectResponse, AssignSlotRequest, AssignSlotResponse,
     CreateAccountRequest, LoginRequest, LoginResponse, MoveSlotRequest, MoveSlotResponse,
-    SelectSlotRequest, SetBanksRequest, SetMappingRequest, SetSlotRequest,
+    SelectSlotRequest, SetBanksRequest, SetLayerPiecesRequest, SetMappingRequest, SetSlotRequest,
 };
 use ovs_proto::realtime::{ServerMessage, StateChange};
 use ovs_types::config::{
-    DisplayMode, Layer, OutputConfig, Piece, PlaybackDirection, PlaybackMode, Show, Slot, SlotSync,
-    SourceRef,
+    DisplayMode, Layer, OutputConfig, Piece, PieceRouting, PlaybackDirection, PlaybackMode, Show,
+    Slot, SlotSync, SourceRef,
 };
 use ovs_types::geometry::{FrameRate, RectPx, SizePx};
 use ovs_types::id::{LayerId, MediaItemId};
@@ -648,6 +648,162 @@ async fn a_mapping_reaches_the_wall_without_stopping_the_show() {
         .with_database(|database| database.load_show(harness.show_id))
         .expect("loads");
     assert_eq!(2, stored.pieces.len(), "the mapping is on disk");
+}
+
+/// Two pieces on one wall, put under the running show.
+async fn two_pieces(harness: &Harness) -> (Piece, Piece) {
+    let wall = a_wall("Upstage wall");
+    let left = Piece::new(
+        "Left half",
+        wall.id,
+        RectPx::new(0, 0, 960, 1080),
+        RectPx::new(0, 0, 960, 1080),
+    );
+    let right = Piece::new(
+        "Right half",
+        wall.id,
+        RectPx::new(960, 0, 960, 1080),
+        RectPx::new(960, 0, 960, 1080),
+    );
+    let (status, body) = harness
+        .put(
+            &format!("/api/v1/shows/{}/mapping", harness.show_id),
+            &SetMappingRequest {
+                outputs: vec![wall],
+                pieces: vec![left.clone(), right.clone()],
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    (left, right)
+}
+
+/// Where the running show routes the harness's layer.
+fn routing(harness: &Harness) -> Option<PieceRouting> {
+    harness.state.with_state(|current| {
+        current
+            .show()
+            .and_then(|show| show.layer(harness.layer_id))
+            .map(|layer| layer.pieces.clone())
+    })
+}
+
+#[tokio::test]
+async fn a_layer_is_put_on_one_wall_without_stopping_the_show() {
+    // The owner, 2026-11-28: a name on piece 3 alone, an effect layer on 1 and
+    // 2. A tick in the matrix is judged on the walls, so it lands as a mapping
+    // does: under the running show, nothing reopened.
+    let harness = Harness::start().await;
+    let (left, _right) = two_pieces(&harness).await;
+    harness.state.mutate_state(|current| {
+        let change = current.update_master(|master| master.set_dimmer(0.42));
+        ((), change)
+    });
+
+    let only_left = PieceRouting::Only {
+        pieces: vec![left.id],
+    };
+    let (status, body) = harness
+        .put(
+            &format!(
+                "/api/v1/shows/{}/layers/{}/pieces",
+                harness.show_id, harness.layer_id
+            ),
+            &SetLayerPiecesRequest {
+                pieces: only_left.clone(),
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    assert_eq!(routing(&harness), Some(only_left.clone()), "on the wall");
+    let dimmer = harness.state.with_state(|current| current.master().dimmer);
+    assert!(
+        (dimmer - 0.42).abs() < 0.001,
+        "and the show was not reopened"
+    );
+    let stored = harness
+        .state
+        .with_database(|database| database.load_show(harness.show_id))
+        .expect("loads");
+    assert_eq!(
+        stored
+            .layer(harness.layer_id)
+            .map(|layer| layer.pieces.clone()),
+        Some(only_left),
+        "and on disk"
+    );
+}
+
+#[tokio::test]
+async fn a_layer_cannot_be_put_on_a_piece_the_show_does_not_have() {
+    // A client whose mapping is not the server's. Told, rather than given a
+    // tick that silently does nothing.
+    let harness = Harness::start().await;
+    two_pieces(&harness).await;
+
+    let (status, _) = harness
+        .put(
+            &format!(
+                "/api/v1/shows/{}/layers/{}/pieces",
+                harness.show_id, harness.layer_id
+            ),
+            &SetLayerPiecesRequest {
+                pieces: PieceRouting::Only {
+                    pieces: vec![ovs_types::id::PieceId::new()],
+                },
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        routing(&harness),
+        Some(PieceRouting::Every),
+        "nothing written"
+    );
+}
+
+#[tokio::test]
+async fn a_piece_taken_out_of_the_mapping_is_taken_out_of_the_routing() {
+    // The mapping and the matrix are two doors into one document. Taking a
+    // wall's piece away must not leave a layer naming it.
+    let harness = Harness::start().await;
+    let (left, right) = two_pieces(&harness).await;
+    let (status, body) = harness
+        .put(
+            &format!(
+                "/api/v1/shows/{}/layers/{}/pieces",
+                harness.show_id, harness.layer_id
+            ),
+            &SetLayerPiecesRequest {
+                pieces: PieceRouting::Only {
+                    pieces: vec![left.id, right.id],
+                },
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let wall = harness
+        .state
+        .with_state(|current| current.show().expect("open").outputs[0].clone());
+    let (status, body) = harness
+        .put(
+            &format!("/api/v1/shows/{}/mapping", harness.show_id),
+            &SetMappingRequest {
+                outputs: vec![wall],
+                pieces: vec![left.clone()],
+            },
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    assert_eq!(
+        routing(&harness),
+        Some(PieceRouting::Only {
+            pieces: vec![left.id]
+        })
+    );
 }
 
 #[tokio::test]

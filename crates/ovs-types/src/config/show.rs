@@ -475,6 +475,32 @@ impl Show {
         changed
     }
 
+    /// Takes every piece the show no longer has out of its layers' routing,
+    /// and says whether it changed anything.
+    ///
+    /// **Dropped rather than refused.** A piece is deleted in the mapping and
+    /// a layer's routing names it in another part of the document; a client
+    /// that deletes the one without the other — any client written before the
+    /// matrix existed — would otherwise have every later save refused over a
+    /// wall that is already gone. A layer routed to a piece that is not there
+    /// is in nothing's picture either way, so nothing that shows changes.
+    ///
+    /// A layer whose list empties stays on no piece rather than going back to
+    /// every one: it was kept off the others deliberately.
+    pub fn forget_missing_pieces(&mut self) -> bool {
+        let pieces: std::collections::BTreeSet<_> =
+            self.pieces.iter().map(|piece| piece.id).collect();
+        let mut changed = false;
+        for layer in &mut self.layers {
+            if let crate::config::PieceRouting::Only { pieces: routed } = &mut layer.pieces {
+                let before = routed.len();
+                routed.retain(|piece| pieces.contains(piece));
+                changed |= routed.len() != before;
+            }
+        }
+        changed
+    }
+
     /// Brings a show saved while some modules had a second version into line
     /// with there being one of each, and says whether it changed anything.
     ///
@@ -1315,6 +1341,57 @@ mod tests {
         assert_eq!(errors.len(), 2);
         assert!(errors.to_string().contains("master.default_dimmer"));
         assert!(errors.to_string().contains("master.default_crossfader"));
+    }
+
+    #[test]
+    fn a_piece_taken_out_of_the_mapping_leaves_every_layers_routing() {
+        // A wall taken down. A client that deletes the piece without touching
+        // the layers — any written before the matrix — must still be able to
+        // save, and the layer still names its other walls.
+        let mut show = Show::new("Show");
+        let output = crate::id::OutputId::new();
+        let kept = Piece::new(
+            "Left",
+            output,
+            RectPx::new(0, 0, 960, 1080),
+            RectPx::new(0, 0, 960, 1080),
+        );
+        let gone = Piece::new(
+            "Right",
+            output,
+            RectPx::new(960, 0, 960, 1080),
+            RectPx::new(0, 0, 960, 1080),
+        );
+        let (kept_id, gone_id) = (kept.id, gone.id);
+        show.pieces = vec![kept];
+
+        let mut both = Layer::new("Both", 0);
+        both.pieces = crate::config::PieceRouting::Only {
+            pieces: vec![kept_id, gone_id],
+        };
+        let mut only_gone = Layer::new("Only the right", 1);
+        only_gone.pieces = crate::config::PieceRouting::Only {
+            pieces: vec![gone_id],
+        };
+        show.layers = vec![both, only_gone, Layer::new("Everywhere", 2)];
+
+        assert!(show.forget_missing_pieces(), "something was dropped");
+        assert_eq!(
+            show.layers[0].pieces,
+            crate::config::PieceRouting::Only {
+                pieces: vec![kept_id]
+            }
+        );
+        assert_eq!(
+            show.layers[1].pieces,
+            crate::config::PieceRouting::Only { pieces: Vec::new() },
+            "kept off the others on purpose, so it stays off them"
+        );
+        assert_eq!(show.layers[2].pieces, crate::config::PieceRouting::Every);
+        assert!(
+            !show.forget_missing_pieces(),
+            "and a second pass finds nothing"
+        );
     }
 
     #[test]

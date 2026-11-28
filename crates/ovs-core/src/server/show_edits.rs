@@ -11,6 +11,7 @@
 //! PUT    /shows/{id}/layers/{l}/banks                  how much matrix it shows
 //! PUT    /shows/{id}/layers/{l}/slots/{n}/settings     everything but its source
 //! PUT    /shows/{id}/mapping                          the outputs and their pieces
+//! PUT    /shows/{id}/layers/{l}/pieces                 which pieces show a layer
 //! PUT    /shows/{id}/lock                             lock or unlock, administrators only
 //! PUT    /shows/{id}/layers/{l}/hidden                 hide from Live, administrators only
 //! ```
@@ -50,9 +51,12 @@ use axum::Json;
 use ovs_proto::http::{
     AddEffectRequest, AddEffectResponse, AssignSlotRequest, AssignSlotResponse, LockTarget,
     MoveSlotRequest, MoveSlotResponse, OrderEffectsRequest, OrderEffectsResponse, SetBanksRequest,
-    SetLayerHiddenRequest, SetLockRequest, SetLockResponse, SetMappingRequest, SetSlotRequest,
+    SetLayerHiddenRequest, SetLayerPiecesRequest, SetLockRequest, SetLockResponse,
+    SetMappingRequest, SetSlotRequest,
 };
-use ovs_types::config::{EffectInstance, Layer, Show, Slot, SlotMove, SlotMoveError, SourceRef};
+use ovs_types::config::{
+    EffectInstance, Layer, PieceRouting, Show, Slot, SlotMove, SlotMoveError, SourceRef,
+};
 use ovs_types::id::{EffectInstanceId, LayerId, ShowId};
 use ovs_types::time::Timestamp;
 
@@ -150,6 +154,9 @@ fn store(
     let mut show = show;
     show.assign_missing_ids();
     show.adopt_one_of_each();
+    // A mapping edit that took a piece away takes it out of every layer's
+    // routing in the same write.
+    show.forget_missing_pieces();
 
     // **A locked effect or generator stays where it is**, whoever asks
     // (owner, 2026-10-19): taking an effect off, putting a chain in order or
@@ -719,6 +726,58 @@ pub async fn set_mapping(
     // Validated as a whole document by the store, like every other edit here,
     // so a mapping the model refuses is refused with nothing written and the
     // wall still showing what it was showing.
+    let updated_at = store(&state, show, |_| {})?;
+    Ok(Json(AssignSlotResponse {
+        updated_at,
+        replaced: None,
+    }))
+}
+
+/// Sets which pieces show a layer: one row of the routing matrix.
+///
+/// The owner, 2026-11-28: a background on every wall, a name on one, an effect
+/// layer on two of them. A tick is judged on the walls it changes, so this is
+/// the same kind of targeted edit a mapping is: the document the server holds
+/// is edited, stored and installed without the show reopening.
+///
+/// # Errors
+///
+/// Returns [`ApiFailure`] when the show or layer is not there, or when the list
+/// names a piece the show does not have. That is refused rather than dropped:
+/// a client sending one has a mapping that is not the server's, and saying so
+/// is more use to it than a tick that silently did nothing.
+pub async fn set_pieces(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((show_id, layer_id)): Path<(String, String)>,
+    Json(request): Json<SetLayerPiecesRequest>,
+) -> ApiResult<Json<AssignSlotResponse>> {
+    authenticate(&state, &headers)?;
+    let show_id: ShowId = parse_id(&show_id)?;
+    let layer_id: LayerId = parse_id(&layer_id)?;
+
+    let mut show = document(&state, show_id)?;
+    if let PieceRouting::Only { pieces } = &request.pieces {
+        if let Some(missing) = pieces
+            .iter()
+            .find(|piece| !show.pieces.iter().any(|known| known.id == **piece))
+        {
+            return Err(ApiFailure::bad_request(
+                "unknown_piece",
+                format!("this show has no piece {missing}"),
+            ));
+        }
+    }
+    let layer = layer_of(&mut show, layer_id)?;
+    if layer.pieces == request.pieces {
+        // Already so: nothing stored, nothing published.
+        return Ok(Json(AssignSlotResponse {
+            updated_at: show.updated_at,
+            replaced: None,
+        }));
+    }
+    layer.pieces = request.pieces;
+
     let updated_at = store(&state, show, |_| {})?;
     Ok(Json(AssignSlotResponse {
         updated_at,

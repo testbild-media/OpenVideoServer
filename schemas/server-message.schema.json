@@ -1280,6 +1280,14 @@
           "format": "uint32",
           "minimum": 0.0
         },
+        "pieces": {
+          "description": "Which pieces show this layer: its row of the routing matrix.\n\nAbsent from a document written before the matrix existed, which reads as every piece — what every layer did then.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/PieceRouting"
+            }
+          ]
+        },
         "route": {
           "description": "Which bus this layer feeds.",
           "allOf": [
@@ -2105,6 +2113,49 @@
       "description": "PieceId (ULID, 26 characters)",
       "type": "string",
       "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$"
+    },
+    "PieceRouting": {
+      "description": "Which pieces show a layer: its row of the routing matrix.\n\nThe owner, 2026-11-28: \"eigentlich müsste man eine Art Routing Matrix haben für jeden Layer und jedes Piece … Background A/B gehen auf alle, Layer Name geht nur auf Piece 3, Effekt Layer 1 geht nur auf Piece 1/2\". So each wall can carry different content while the pieces keep taking their own rectangle of the one composition: this says *whether* a layer is in a piece's picture, never *where* — where is the layer's transform and the piece's rectangle, as before.\n\nEvery piece by default, which is what every layer did before this existed, and which takes in a piece added later: a background meant for every wall should not go dark on the one added tomorrow. A layer given a list keeps to it, and a piece added later is not on it.",
+      "oneOf": [
+        {
+          "description": "Every piece in the show, now and later.",
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "every"
+              ]
+            }
+          }
+        },
+        {
+          "description": "These pieces and no others. Empty is a layer on no wall at all.",
+          "type": "object",
+          "required": [
+            "kind",
+            "pieces"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "only"
+              ]
+            },
+            "pieces": {
+              "description": "The pieces, by identity. One the show no longer has is dropped when the show is stored ([`crate::config::Show::forget_missing_pieces`]).",
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/PieceId"
+              }
+            }
+          }
+        }
+      ]
     },
     "PieceSource": {
       "description": "Which picture a piece takes its rectangle out of.\n\nThe composition is the show as it leaves the server, and is what every piece took until the owner asked for a choice (2026-09-23). The three buses are what it is made of: A and B are the two sides of the crossfade, and M is the master path that goes over them.\n\nA wall fed from one bus is a monitor — it shows the look coming up rather than the look going out, which is the thing an operator is judging a crossfade against and cannot see on the wall itself.\n\n**One layer's own picture is not here yet.** A layer composites straight into its bus, so there is no image of one on its own to sample, and giving this a variant the renderer cannot honour would be a control that does nothing.",

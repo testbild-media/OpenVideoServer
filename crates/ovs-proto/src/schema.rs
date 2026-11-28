@@ -185,6 +185,10 @@ pub fn generate_protocol() -> Vec<GeneratedSchema> {
             crate::http::SetLayerHiddenRequest
         ),
         schema!(
+            "set-layer-pieces-request.schema.json",
+            crate::http::SetLayerPiecesRequest
+        ),
+        schema!(
             "move-slot-response.schema.json",
             crate::http::MoveSlotResponse
         ),

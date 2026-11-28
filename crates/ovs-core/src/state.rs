@@ -288,6 +288,8 @@ impl AuthoritativeState {
         // And one of each: a show saved while a module still had a second
         // version opens numbered as the module now is.
         show.adopt_one_of_each();
+        // And routed only to pieces it still has.
+        show.forget_missing_pieces();
         let dmx_enabled = self.master.dmx_enabled;
         self.master = MasterLive::on_restart(&show.master, snapshot);
         self.master.dmx_enabled = dmx_enabled;

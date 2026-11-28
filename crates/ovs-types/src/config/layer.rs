@@ -13,7 +13,7 @@ use crate::config::slot::{Slot, SourceRef};
 use crate::config::EffectInstance;
 use crate::error::{ValidationError, ValidationErrors};
 use crate::geometry::Transform2D;
-use crate::id::LayerId;
+use crate::id::{LayerId, PieceId};
 
 /// The bank count a layer has when its document does not say.
 ///
@@ -90,6 +90,51 @@ impl Route {
     #[must_use]
     pub const fn is_crossfaded(self) -> bool {
         matches!(self, Self::A | Self::B)
+    }
+}
+
+/// Which pieces show a layer: its row of the routing matrix.
+///
+/// The owner, 2026-11-28: "eigentlich müsste man eine Art Routing Matrix haben
+/// für jeden Layer und jedes Piece … Background A/B gehen auf alle, Layer Name
+/// geht nur auf Piece 3, Effekt Layer 1 geht nur auf Piece 1/2". So each wall
+/// can carry different content while the pieces keep taking their own
+/// rectangle of the one composition: this says *whether* a layer is in a
+/// piece's picture, never *where* — where is the layer's transform and the
+/// piece's rectangle, as before.
+///
+/// Every piece by default, which is what every layer did before this existed,
+/// and which takes in a piece added later: a background meant for every wall
+/// should not go dark on the one added tomorrow. A layer given a list keeps
+/// to it, and a piece added later is not on it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PieceRouting {
+    /// Every piece in the show, now and later.
+    #[default]
+    Every,
+    /// These pieces and no others. Empty is a layer on no wall at all.
+    Only {
+        /// The pieces, by identity. One the show no longer has is dropped
+        /// when the show is stored ([`crate::config::Show::forget_missing_pieces`]).
+        pieces: Vec<PieceId>,
+    },
+}
+
+impl PieceRouting {
+    /// Whether a layer routed this way is in the given piece's picture.
+    #[must_use]
+    pub fn includes(&self, piece: PieceId) -> bool {
+        match self {
+            Self::Every => true,
+            Self::Only { pieces } => pieces.contains(&piece),
+        }
+    }
+
+    /// Whether this is the default, for leaving it out of a document.
+    #[must_use]
+    pub const fn is_every(&self) -> bool {
+        matches!(self, Self::Every)
     }
 }
 
@@ -230,6 +275,12 @@ pub struct Layer {
     /// ([`crate::control::carry_locks`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
+    /// Which pieces show this layer: its row of the routing matrix.
+    ///
+    /// Absent from a document written before the matrix existed, which reads
+    /// as every piece — what every layer did then.
+    #[serde(default, skip_serializing_if = "PieceRouting::is_every")]
+    pub pieces: PieceRouting,
 }
 
 impl Layer {
@@ -304,6 +355,7 @@ impl Layer {
             slot_control: SlotControl::Dmx,
             effects: Vec::new(),
             hidden: false,
+            pieces: PieceRouting::Every,
         }
     }
 
@@ -491,6 +543,41 @@ impl Layer {
 mod tests {
     use super::*;
     use crate::id::MediaItemId;
+
+    #[test]
+    fn a_layer_from_before_the_matrix_is_on_every_piece() {
+        // Every show on disk was written before the matrix, and every one of
+        // its layers was on every wall. Reading one must not take a layer off
+        // anything.
+        let mut written = serde_json::to_value(Layer::new("Background", 0)).expect("ok");
+        assert!(
+            written.get("pieces").is_none(),
+            "every piece is the default and is left out: {written}"
+        );
+        written.as_object_mut().expect("an object").remove("pieces");
+        let read: Layer = serde_json::from_value(written).expect("an older document");
+        assert_eq!(read.pieces, PieceRouting::Every);
+        assert!(read.pieces.includes(PieceId::new()));
+    }
+
+    #[test]
+    fn a_layer_on_some_pieces_is_on_those_and_no_others() {
+        let (third, fourth) = (PieceId::new(), PieceId::new());
+        let mut layer = Layer::new("Name", 3);
+        layer.pieces = PieceRouting::Only {
+            pieces: vec![third],
+        };
+
+        let read: Layer =
+            serde_json::from_value(serde_json::to_value(&layer).expect("ok")).expect("ok");
+        assert_eq!(read.pieces, layer.pieces, "and it survives a save");
+        assert!(read.pieces.includes(third));
+        assert!(!read.pieces.includes(fourth));
+        assert!(
+            !PieceRouting::Only { pieces: Vec::new() }.includes(third),
+            "an empty list is no wall at all, not every wall"
+        );
+    }
 
     #[test]
     fn a_clip_dropped_on_an_empty_pad_lands_in_index_order() {

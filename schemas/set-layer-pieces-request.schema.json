@@ -1,0 +1,69 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "SetLayerPiecesRequest",
+  "description": "Sets which pieces show a layer: one row of the routing matrix.\n\nIts own request, like a bank or a mapping, because it is set with the show on and watched on the walls: sending the whole show would reload it.",
+  "type": "object",
+  "required": [
+    "pieces"
+  ],
+  "properties": {
+    "pieces": {
+      "description": "Every piece, or these and no others.",
+      "allOf": [
+        {
+          "$ref": "#/definitions/PieceRouting"
+        }
+      ]
+    }
+  },
+  "definitions": {
+    "PieceId": {
+      "description": "PieceId (ULID, 26 characters)",
+      "type": "string",
+      "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$"
+    },
+    "PieceRouting": {
+      "description": "Which pieces show a layer: its row of the routing matrix.\n\nThe owner, 2026-11-28: \"eigentlich müsste man eine Art Routing Matrix haben für jeden Layer und jedes Piece … Background A/B gehen auf alle, Layer Name geht nur auf Piece 3, Effekt Layer 1 geht nur auf Piece 1/2\". So each wall can carry different content while the pieces keep taking their own rectangle of the one composition: this says *whether* a layer is in a piece's picture, never *where* — where is the layer's transform and the piece's rectangle, as before.\n\nEvery piece by default, which is what every layer did before this existed, and which takes in a piece added later: a background meant for every wall should not go dark on the one added tomorrow. A layer given a list keeps to it, and a piece added later is not on it.",
+      "oneOf": [
+        {
+          "description": "Every piece in the show, now and later.",
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "every"
+              ]
+            }
+          }
+        },
+        {
+          "description": "These pieces and no others. Empty is a layer on no wall at all.",
+          "type": "object",
+          "required": [
+            "kind",
+            "pieces"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "only"
+              ]
+            },
+            "pieces": {
+              "description": "The pieces, by identity. One the show no longer has is dropped when the show is stored ([`crate::config::Show::forget_missing_pieces`]).",
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/PieceId"
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

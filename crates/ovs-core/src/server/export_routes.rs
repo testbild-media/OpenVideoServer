@@ -147,6 +147,8 @@ pub async fn import(
     // second version names that number, and a patch entry the footprint
     // it had then.
     show.adopt_one_of_each();
+    // And routing to a piece the package's mapping no longer has dropped.
+    show.forget_missing_pieces();
     show.validate().map_err(ApiFailure::invalid)?;
 
     // A package of a show this server already has replaces it, which makes
