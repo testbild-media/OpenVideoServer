@@ -8992,6 +8992,82 @@ mod tests {
     }
 
     #[test]
+    fn a_glitch_late_in_the_day_still_snows_and_still_jumps() {
+        let _gpu = crate::vulkan::one_gpu_at_a_time();
+        // The clock a pass reads counts from when the renderer started, folded
+        // into a day, and the glitch drew its numbers from a sine hash that
+        // gives out as its argument grows. On an NVIDIA card (2026-11-17): one
+        // flat level of snow from forty minutes on, the picture a quarter
+        // darker instead, and from an hour on not one line jumping. The test
+        // above reads the clock at nought and one, where it still worked.
+        const SIDE: u32 = 64;
+        let Some(mut canvas) = backend(SIDE, SIDE) else {
+            return;
+        };
+        let layer = LayerId::new();
+        let grey = MediaItemId::new();
+        let ramp = MediaItemId::new();
+        canvas
+            .set_media_texture(
+                grey,
+                &rgba(&pattern(SIDE, |_, _| [128, 128, 128, 255]), SIDE, SIDE),
+            )
+            .expect("uploads");
+        // A ramp across, so a line moved sideways is a line that changed.
+        canvas
+            .set_media_texture(
+                ramp,
+                &rgba(
+                    &pattern(SIDE, |x, _| [(x * 4) as u8, 0, 0, 255]),
+                    SIDE,
+                    SIDE,
+                ),
+            )
+            .expect("uploads");
+        let faults = |tear: f64, noise: f64| {
+            effect_at(
+                "ovs.tv_glitch",
+                1,
+                &[
+                    ("amount", ParameterValue::Float(1.0)),
+                    ("tear", ParameterValue::Float(tear)),
+                    ("noise", ParameterValue::Float(noise)),
+                    ("roll", ParameterValue::Float(0.0)),
+                    ("vertical_hold", ParameterValue::Float(0.0)),
+                ],
+            )
+        };
+
+        // Twenty-three hours in: as late as the day's clock gets.
+        canvas.set_effect_time(23.0 * 60.0 * 60.0);
+
+        let snow = composed_frame(&mut canvas, &effected(layer, grey, &faults(0.0, 1.0)), SIDE);
+        let levels = snow
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pixel| pixel[0])
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        // Grey plus or minus a quarter is a hundred and twenty-eight levels,
+        // and four thousand pixels land on nearly all of them.
+        assert!(levels >= 64, "the snow has {levels} levels, not grain");
+
+        let still = composed_frame(&mut canvas, &effected(layer, ramp, &faults(0.0, 0.0)), SIDE);
+        let torn = composed_frame(&mut canvas, &effected(layer, ramp, &faults(1.0, 0.0)), SIDE);
+        let row = (SIDE * 4) as usize;
+        let jumped = (0..SIDE as usize)
+            .filter(|y| torn[y * row..(y + 1) * row] != still[y * row..(y + 1) * row])
+            .count();
+        // A third of the lines at full tear, give or take what sixty-four of
+        // them can give or take.
+        assert!(
+            (6..=40).contains(&jumped),
+            "{jumped} of {SIDE} lines jumped"
+        );
+    }
+
+    #[test]
     fn a_shake_moves_the_picture_and_never_past_its_edge() {
         let _gpu = crate::vulkan::one_gpu_at_a_time();
         // The owner, 2026-10-18: "allerdings sollte beim Shaken ja leicht

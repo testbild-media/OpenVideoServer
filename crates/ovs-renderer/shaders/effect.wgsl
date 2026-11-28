@@ -567,15 +567,45 @@ fn rgb_split(uv: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(carried / alpha, alpha);
 }
 
-/// A repeatable number in `0.0..1.0` from a point.
+/// A repeatable number in `0.0..1.0` from three whole numbers.
 ///
-/// The usual sine-and-fract hash. It is not a good random number generator and
-/// does not need to be: what it has to do is look unrelated to its neighbours,
-/// and it is the same on every card given the same input, which is what keeps
-/// two outputs showing one composition from glitching differently.
-fn hash21(point: vec2<f32>) -> f32 {
-    return fract(sin(dot(point, vec2<f32>(127.1, 311.7))) * 43758.5453123);
+/// In integers, through the same mix as the dither, so it is the same number
+/// on every card: what keeps two outputs showing one composition from
+/// glitching differently, and what lets a tile drawn on one machine be checked
+/// on another. Each argument must hold a whole number; a fraction is dropped.
+///
+/// **Not the sine hash this used to be**, `fract(sin(dot(p, (127.1, 311.7)))
+/// * 43758.5)`. That is only a hash while its argument is small, and here it
+/// was fed the line, the frame and the clock, which is up to a day of seconds.
+/// A card takes a sine by first dividing by two pi, and once the quotient
+/// passes 2^23 an `f32` has no fraction left to take the sine of. Measured on
+/// an NVIDIA card (2026-11-17, a grey picture under the glitch, by the day's
+/// clock): the snow went from 121 levels at nought to 32 at twenty minutes
+/// and to one level, the picture darkened by a quarter, at forty; from an
+/// hour on not one line jumped. The clock is counted from when the renderer
+/// started, so a server up for more than an hour showed a glitch that was a
+/// dimmer, a rolling band and a picture stuck off its hold. And Mesa's
+/// software renderer took the same sines differently, so the tile matched on
+/// no card but the one it was drawn on.
+fn chance(a: f32, b: f32, c: f32) -> f32 {
+    let seed = mixed(as_whole(a) ^ mixed(as_whole(b) ^ mixed(as_whole(c))));
+    // Twenty-four bits, which an `f32` holds exactly, so this never reaches one.
+    return f32(seed >> 8u) / 16777216.0;
 }
+
+/// A whole number's bits, so a negative one is a different number rather than
+/// nought.
+fn as_whole(value: f32) -> u32 {
+    return bitcast<u32>(i32(floor(value)));
+}
+
+/// Which of the glitch's numbers a call to [`chance`] is for, so two of them
+/// asked about the same line and moment are not the same number.
+const GLITCH_PICKED: f32 = 0.0;
+const GLITCH_SHIFT: f32 = 1.0;
+const GLITCH_THROWN: f32 = 2.0;
+const GLITCH_BAND_PICKED: f32 = 3.0;
+const GLITCH_BAND_SHIFT: f32 = 4.0;
 
 /// A picture coming apart the way a tube did.
 ///
@@ -604,9 +634,9 @@ fn tv_glitch(uv: vec2<f32>, source: vec4<f32>) -> vec4<f32> {
     // times a second rather than every frame, so a jump lasts long enough to
     // be seen.
     let roll_index = floor(seconds * GLITCH_ROLLS_A_SECOND);
-    let picked = hash21(vec2<f32>(line, roll_index));
+    let picked = chance(line, roll_index, GLITCH_PICKED);
     if picked > 1.0 - tear * 0.35 {
-        let shift = hash21(vec2<f32>(line, roll_index + 7.0)) - 0.5;
+        let shift = chance(line, roll_index, GLITCH_SHIFT) - 0.5;
         at.x = at.x + shift * tear * 0.15;
     }
 
@@ -634,14 +664,14 @@ fn tv_glitch(uv: vec2<f32>, source: vec4<f32>) -> vec4<f32> {
     let hold = max(effect.colour.x, 0.0) * master;
     if hold > 0.0 {
         let step = floor(seconds * GLITCH_SYNC_JUMPS_A_SECOND);
-        let thrown = (hash21(vec2<f32>(step, 19.0)) * 2.0 - 1.0) * hold;
+        let thrown = (chance(step, 0.0, GLITCH_THROWN) * 2.0 - 1.0) * hold;
 
         // And the bands, each on its own. Only some of them, for the reason
         // only some lines tear: all of them at once is a texture.
         let band = floor(uv.y * GLITCH_SYNC_BANDS);
         var jumped = 0.0;
-        if hash21(vec2<f32>(band, step + 3.0)) > 0.65 {
-            jumped = (hash21(vec2<f32>(band, step + 11.0)) * 2.0 - 1.0)
+        if chance(band, step, GLITCH_BAND_PICKED) > 0.65 {
+            jumped = (chance(band, step, GLITCH_BAND_SHIFT) * 2.0 - 1.0)
                 * hold
                 * GLITCH_SYNC_BAND_SHARE;
         }
@@ -654,7 +684,13 @@ fn tv_glitch(uv: vec2<f32>, source: vec4<f32>) -> vec4<f32> {
     // **Snow**, which is the only one of the three that is per pixel rather
     // than per line, and the reason this is called artefacts rather than
     // noise: it sits on top of the picture instead of replacing it.
-    let grain = hash21(vec2<f32>(uv.x * lines, uv.y * lines + seconds * 60.0)) - 0.5;
+    //
+    // Per pixel and per frame of the wall, both as whole numbers: the pixel
+    // from where its centre falls, which no card rounds differently, and the
+    // frame from the clock and how long one is.
+    let pixel = floor(uv / effect.texel);
+    let frame = round(seconds / max(effect.frame, 0.0001));
+    let grain = chance(pixel.x, pixel.y, frame) - 0.5;
     let lifted = colour.rgb + vec3<f32>(grain * snow * 0.5) + vec3<f32>(band * 0.12);
 
     return vec4<f32>(clamp(lifted, vec3<f32>(0.0), vec3<f32>(1.0)), source.a);
@@ -774,9 +810,9 @@ fn edges(uv: vec2<f32>, source: vec4<f32>) -> vec4<f32> {
 
 /// A well-mixed thirty-two bits from thirty-two, in integers.
 ///
-/// The PCG output function. Not the sine hash the glitch uses: that one is fine
-/// for texture and poor at large inputs, and this one is fed a pixel position
-/// and a frame count that climb for ever.
+/// The PCG output function, fed a pixel position and a frame count that climb
+/// for ever. The glitch draws its numbers from it too, through [`chance`],
+/// since a sine hash it had there gave out as the clock grew.
 fn mixed(value: u32) -> u32 {
     let state = value * 747796405u + 2891336453u;
     let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
