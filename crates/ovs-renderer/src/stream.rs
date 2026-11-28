@@ -632,6 +632,15 @@ mod tests {
             println!("skipped the fallback half: this build has no h264_nvenc");
             return;
         }
+        if names.iter().all(|name| *name == "h264_nvenc") {
+            // A driver that gives more sessions than this opens, so the
+            // fallback is not reached here either. Eight was the limit this
+            // was written against, and still is on the reference server's
+            // 550.163; the dev machine's 610.88 gave all twelve (2026-11-28).
+            // The twelfth opening is still what is proved.
+            println!("skipped the fallback half: this driver gave every one of twelve a session");
+            return;
+        }
 
         // Something other than the card, whichever software encoder this
         // build has. Naming one here made this fail against an FFmpeg built
