@@ -12,6 +12,7 @@
 
 import type {
   AddressSuggestionResponse,
+  PieceRouting,
   ImportShowResponse,
   AddEffectResponse,
   OrderEffectsResponse,
@@ -211,6 +212,12 @@ export interface OvsBridge {
     layerId: string,
     hidden: boolean,
   ): Promise<Answer<SetLockResponse>>;
+  /** Sets which pieces show a layer: one row of the routing matrix. */
+  setLayerPieces(
+    showId: string,
+    layerId: string,
+    pieces: PieceRouting,
+  ): Promise<Answer<AssignSlotResponse>>;
   /**
    * Moves a slot to another pad, of its own layer or `toLayer`, with
    * everything it carries. A pad that is taken swaps with it.
@@ -457,6 +464,8 @@ const bridge: OvsBridge = {
     ipcRenderer.invoke('ovs:move-slot', showId, layerId, from, to, toLayer),
   setLayerHidden: (showId, layerId, hidden) =>
     ipcRenderer.invoke('ovs:set-layer-hidden', showId, layerId, hidden),
+  setLayerPieces: (showId, layerId, pieces) =>
+    ipcRenderer.invoke('ovs:set-layer-pieces', showId, layerId, pieces),
   showFolders: () => ipcRenderer.invoke('ovs:show-folders'),
   createShowFolder: (path) => ipcRenderer.invoke('ovs:show-folder-create', path),
   deleteShow: (showId) => ipcRenderer.invoke('ovs:show-delete', showId),

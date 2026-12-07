@@ -30,6 +30,7 @@ import type {
   OutputConfig,
   ParameterValue,
   Piece,
+  PieceRouting,
   Show,
   ShowListEntry,
   ValidationError,
@@ -116,6 +117,8 @@ import {
 import { button, element, make } from './dom.js';
 import { MappingPanel } from './mapping.js';
 import { PatchPanel } from './patch.js';
+import { RoutingPanel } from './routing.js';
+import { withRouting } from '../shared/routing.js';
 
 /** What the editor needs from the rest of the window. */
 export interface EditorDeps {
@@ -258,6 +261,8 @@ export class EditorPanel {
    * Save. There is no second way to save a show.
    */
   readonly #patch: PatchPanel;
+  /** Which pieces show which layers. Live, like the mapping. */
+  readonly #routing: RoutingPanel;
 
   constructor(deps: EditorDeps) {
     this.#ovs = deps.ovs;
@@ -286,6 +291,12 @@ export class EditorPanel {
           }
         });
       },
+    });
+
+    this.#routing = new RoutingPanel({
+      show: () => this.#draft?.show ?? null,
+      setPieces: (layerId, pieces) => this.#setPieces(layerId, pieces),
+      note: (message) => this.#note(message),
     });
 
     this.#patch = new PatchPanel({
@@ -462,6 +473,7 @@ export class EditorPanel {
     this.#drawLayers();
     this.#drawLayer();
     this.#mapping.draw();
+    this.#routing.draw();
     this.#patch.draw();
   }
 
@@ -1840,6 +1852,42 @@ export class EditorPanel {
       };
     }
     this.draw();
+  }
+
+  /**
+   * Puts one row of the routing matrix on the walls, at once.
+   *
+   * Not an edit of the draft, for the reason hiding a layer is not: the server
+   * takes it by a request of its own and keeps it across every save. So what
+   * is in hand is stamped with it and does not read as a change waiting for
+   * Save.
+   */
+  async #setPieces(layerId: string, pieces: PieceRouting): Promise<string | null> {
+    const show = this.#draft?.show;
+    if (show === undefined) {
+      return 'no show is open';
+    }
+    const answer = await this.#ovs.setLayerPieces(show.id, layerId, pieces);
+    if (!answer.ok) {
+      return answer.message;
+    }
+    if (this.#draft !== null) {
+      const { updated_at } = answer.value;
+      this.#draft = {
+        saved: {
+          ...this.#draft.saved,
+          layers: withRouting(this.#draft.saved.layers, layerId, pieces),
+          updated_at,
+        },
+        show: {
+          ...this.#draft.show,
+          layers: withRouting(this.#draft.show.layers, layerId, pieces),
+          updated_at,
+        },
+      };
+    }
+    this.draw();
+    return null;
   }
 
   // --- effect chains --------------------------------------------------------

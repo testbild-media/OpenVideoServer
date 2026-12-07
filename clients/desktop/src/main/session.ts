@@ -15,6 +15,7 @@
 
 import type {
   AddressSuggestionResponse,
+  PieceRouting,
   AddEffectResponse,
   OrderEffectsResponse,
   AssignSlotResponse,
@@ -652,6 +653,15 @@ export class Session {
     hidden: boolean,
   ): Promise<Answer<SetLockResponse>> {
     return this.#answer((api) => api.setLayerHidden(showId, layerId, hidden));
+  }
+
+  /** Sets which pieces show a layer: one row of the routing matrix. */
+  setLayerPieces(
+    showId: string,
+    layerId: string,
+    pieces: PieceRouting,
+  ): Promise<Answer<AssignSlotResponse>> {
+    return this.#answer((api) => api.setLayerPieces(showId, layerId, pieces));
   }
 
   /** Moves a slot to another pad, of its own layer or `toLayer`. */

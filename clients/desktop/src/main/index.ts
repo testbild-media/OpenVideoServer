@@ -8,6 +8,7 @@
 
 import type {
   DmxProtocols,
+  PieceRouting,
   SetLockRequest,
   TestPatternMode,
   ImportShowResponse,
@@ -367,6 +368,11 @@ function registerHandlers(): void {
     'ovs:set-layer-hidden',
     (_event, showId: string, layerId: string, hidden: boolean) =>
       session.setLayerHidden(showId, layerId, hidden === true),
+  );
+  ipcMain.handle(
+    'ovs:set-layer-pieces',
+    (_event, showId: string, layerId: string, pieces: PieceRouting) =>
+      session.setLayerPieces(showId, layerId, pieces),
   );
   ipcMain.handle(
     'ovs:move-slot',

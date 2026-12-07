@@ -249,6 +249,7 @@ describe('the bridge the window is given', () => {
       'setBanks',
       'setDmxProtocols',
       'setLayerHidden',
+      'setLayerPieces',
       'setLock',
       'setMapping',
       'setSlot',

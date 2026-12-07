@@ -322,6 +322,9 @@
         <button id="tab-mapping" class="settings-tab" type="button" role="tab">
           IO Mapping
         </button>
+        <button id="tab-routing" class="settings-tab" type="button" role="tab">
+          Routing
+        </button>
         <button id="tab-layers" class="settings-tab" type="button" role="tab">
           Layers
         </button>
@@ -437,6 +440,24 @@
       what is in their slots. Configuration and not a show control — creating a
       layer is not something to do while one is playing (owner, 2026-09-23).
     -->
+    <div id="settings-routing" class="settings-pane" hidden>
+      <!--
+        Which pieces show which layers (owner, 2026-11-28): a background on
+        every wall, a name on one, an effect layer on two. A row per layer and
+        a column per piece, and live like the mapping: a tick is on the walls
+        at once, with nothing to Save. The pieces still take their own
+        rectangle of the composition; a tick only says whether a layer is in
+        that picture.
+      -->
+      <section id="routing-panel">
+        <div class="panel-head">
+          <h2>Routing</h2>
+          <span id="routing-says" class="tab-says"></span>
+        </div>
+        <div id="routing-matrix"></div>
+      </section>
+    </div>
+
     <div id="settings-layers" class="settings-pane" hidden>
       <!--
         The list down the left and the chosen layer beside it (owner,

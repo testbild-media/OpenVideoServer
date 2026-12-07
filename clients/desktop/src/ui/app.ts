@@ -37,10 +37,12 @@ const ui = {
   tabMapping: element<HTMLButtonElement>('tab-mapping'),
   tabDmx: element<HTMLButtonElement>('tab-dmx'),
   tabLayers: element<HTMLButtonElement>('tab-layers'),
+  tabRouting: element<HTMLButtonElement>('tab-routing'),
   tabShow: element<HTMLButtonElement>('tab-show'),
   paneMapping: element<HTMLElement>('settings-mapping'),
   paneDmx: element<HTMLElement>('settings-dmx'),
   paneLayers: element<HTMLElement>('settings-layers'),
+  paneRouting: element<HTMLElement>('settings-routing'),
   paneShow: element<HTMLElement>('settings-show'),
   // `edit` and `patch` were here, and the page has had neither since the top
   // bar became LIVE, MEDIA and SETTINGS. `element` throws for an id the page
@@ -92,7 +94,7 @@ let storage: { used: number; total: number } | null = null;
 type Mode = 'live' | 'media' | 'settings';
 
 /** Which tab of Settings, when Settings is the one on screen. */
-type SettingsTab = 'show' | 'mapping' | 'layers' | 'dmx';
+type SettingsTab = 'show' | 'mapping' | 'routing' | 'layers' | 'dmx';
 
 let mode: Mode = 'live';
 
@@ -229,6 +231,7 @@ function applyMode(): void {
   for (const [name, tab, pane] of [
     ['show', ui.tabShow, ui.paneShow],
     ['mapping', ui.tabMapping, ui.paneMapping],
+    ['routing', ui.tabRouting, ui.paneRouting],
     ['layers', ui.tabLayers, ui.paneLayers],
     ['dmx', ui.tabDmx, ui.paneDmx],
   ] as const) {
@@ -508,6 +511,7 @@ for (const [choice, node] of [
 for (const [choice, node] of [
   ['show', ui.tabShow],
   ['mapping', ui.tabMapping],
+  ['routing', ui.tabRouting],
   ['layers', ui.tabLayers],
   ['dmx', ui.tabDmx],
 ] as const) {

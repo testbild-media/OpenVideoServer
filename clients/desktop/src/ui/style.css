@@ -2344,6 +2344,68 @@ h2 {
   grid-template-columns: 300px minmax(0, 1fr);
 }
 
+/* The routing matrix: one section the width of the pane, scrolling both ways
+   when a rig has more pieces than fit. */
+#settings-routing {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+#routing-panel {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+#routing-says.bad {
+  color: var(--bad);
+}
+
+#routing-matrix {
+  overflow: auto;
+  min-height: 0;
+}
+
+table.routing {
+  border-collapse: collapse;
+  font-size: 12px;
+  margin-top: 10px;
+}
+
+table.routing th,
+table.routing td {
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--edge);
+  text-align: center;
+  white-space: nowrap;
+}
+
+table.routing th {
+  color: var(--dim);
+  font-weight: 500;
+}
+
+table.routing th.output {
+  color: var(--text);
+  border-left: 1px solid var(--edge);
+}
+
+table.routing .routing-layer {
+  text-align: left;
+}
+
+table.routing th.piece.off {
+  text-decoration: line-through;
+}
+
+table.routing .every {
+  border-right: 1px solid var(--edge);
+}
+
+/* Ticked because the row is every piece, rather than by hand. */
+table.routing td.by-every input {
+  opacity: 0.55;
+}
+
 #layers-side {
   display: flex;
   flex-direction: column;

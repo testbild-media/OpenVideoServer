@@ -53,6 +53,8 @@ import type {
   MoveSlotRequest,
   MoveSlotResponse,
   SetLayerHiddenRequest,
+  SetLayerPiecesRequest,
+  PieceRouting,
   SourceRef,
   StateSnapshot,
   StatusResponse,
@@ -477,6 +479,24 @@ export class ServerApi {
     return this.#request(
       'PUT',
       `/shows/${encodeURIComponent(showId)}/layers/${encodeURIComponent(layerId)}/hidden`,
+      body,
+    );
+  }
+
+  /**
+   * Sets which pieces show a layer: one row of the routing matrix (owner,
+   * 2026-11-28). Taken with the show on, like a mapping, and refused for a
+   * piece the show does not have.
+   */
+  setLayerPieces(
+    showId: string,
+    layerId: string,
+    pieces: PieceRouting,
+  ): Promise<AssignSlotResponse> {
+    const body: SetLayerPiecesRequest = { pieces };
+    return this.#request(
+      'PUT',
+      `/shows/${encodeURIComponent(showId)}/layers/${encodeURIComponent(layerId)}/pieces`,
       body,
     );
   }
