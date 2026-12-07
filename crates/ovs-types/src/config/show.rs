@@ -671,6 +671,7 @@ impl Show {
         self.validate_layers(&mut out);
         let output_ids = self.validate_outputs(&mut out);
         self.validate_pieces(&output_ids, &mut out);
+        self.validate_routing(&mut out);
         self.validate_patch(&mut out);
 
         out.into_result()

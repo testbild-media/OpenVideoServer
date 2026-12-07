@@ -21,11 +21,13 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ash::vk;
-use ovs_types::config::{BlendMode, DisplayMode, Route};
+use ovs_types::config::{BlendMode, DisplayMode, Route, MAX_ROUTED_COMPOSITIONS};
 use ovs_types::geometry::SizePx;
 use ovs_types::id::{EffectInstanceId, OutputId};
 
-use crate::backend::{BackendError, CompositionSource, Compositor, FrameRequest, OutputBackend};
+use crate::backend::{
+    BackendError, CompositionSource, Compositor, FrameRequest, OutputBackend, RoutedSource,
+};
 use crate::effects::{EffectPass, PassKind};
 use crate::media::DecodedImage;
 use crate::scene::{quad_basis, Quad, Scene, TextureKey, TextureRef};
@@ -242,6 +244,95 @@ struct Buses {
     reopened: vk::RenderPass,
     /// One pipeline per blend mode, writing alpha as well as colour.
     pipelines: [vk::Pipeline; blend::BLEND_MODE_COUNT],
+}
+
+/// One composition the routing matrix asks for beside the whole one.
+///
+/// Its own three buses and its own picture, drawn in the same command buffer
+/// from the same instances, chains and textures as the whole composition:
+/// what differs is only which layers' draws reach it. Drawn through the
+/// buses' render passes and pipelines, which it can be because every image
+/// here has the composition's format.
+///
+/// Made when a show first needs it and kept for as long as the compositor
+/// lives, never freed when the routing shrinks: an output may still hold a
+/// set pointing at it, and an image that is still sampled cannot be let go of
+/// between two frames without a wait nothing else on this path makes.
+struct Routed {
+    buses: [SampledImage; BUS_COUNT],
+    composition: SampledImage,
+}
+
+/// What an output samples one routed composition through.
+#[derive(Clone, Copy, Default)]
+struct BoundRouted {
+    composition: Option<vk::DescriptorSet>,
+    buses: [Option<vk::DescriptorSet>; BUS_COUNT],
+}
+
+/// One routed composition's share of a frame's recording.
+///
+/// The whole composition's stretches are the frame's: a chain ends one for
+/// every composition at once, because they share the scratch it runs in. So
+/// each routed composition has a span per stretch of the whole one's, empty
+/// where none of its layers fall in it.
+#[derive(Default)]
+struct RoutedUpload {
+    /// Each bus's draws, in draw order.
+    runs: [Vec<DrawRun>; BUS_COUNT],
+    /// Where each of the whole composition's stretches is in `runs`, as first
+    /// and count, one for one with `BusUpload::steps`.
+    spans: [Vec<(usize, usize)>; BUS_COUNT],
+    /// The quads that combine its buses into its picture.
+    combine: Vec<DrawRun>,
+    /// Whether M carries one of its layers this frame.
+    m_carries_a_layer: bool,
+}
+
+impl RoutedUpload {
+    fn clear(&mut self) {
+        for runs in &mut self.runs {
+            runs.clear();
+        }
+        for spans in &mut self.spans {
+            spans.clear();
+        }
+        self.combine.clear();
+        self.m_carries_a_layer = false;
+    }
+
+    /// Whether anything was drawn into one of its buses this frame.
+    fn drew(&self, slot: usize) -> bool {
+        self.spans[slot].iter().any(|(_, count)| *count > 0)
+    }
+
+    /// Adds a draw to the span that is open on a bus.
+    ///
+    /// Merged into the draw before it only where the instances run on from
+    /// it. The whole composition can merge any two neighbours that share a
+    /// texture, because it draws every quad; this one skips the layers it
+    /// does not show, and two draws either side of a skipped one are not one
+    /// run of instances.
+    fn extend(&mut self, slot: usize, run: DrawRun) {
+        let Some(span) = self.spans[slot].last_mut() else {
+            return;
+        };
+        let runs = &mut self.runs[slot];
+        match runs.last_mut() {
+            Some(last)
+                if span.1 > 0
+                    && last.set == run.set
+                    && last.pipeline == run.pipeline
+                    && last.first + last.count == run.first =>
+            {
+                last.count += run.count;
+            }
+            _ => {
+                runs.push(run);
+                span.1 += 1;
+            }
+        }
+    }
 }
 
 /// What a layer's effect chain is drawn through.
@@ -497,6 +588,16 @@ pub struct OffscreenTarget {
     /// Another target's buses, for a piece that samples one. Empty on the
     /// compositor, which reads its own through `buses`.
     bound_buses: [Option<vk::DescriptorSet>; BUS_COUNT],
+    /// Another target's routed compositions and their buses, for a piece the
+    /// routing matrix gives one of them. Empty on the compositor.
+    bound_routed: [BoundRouted; MAX_ROUTED_COMPOSITIONS],
+    /// The compositions the routing matrix asks for, on the target that
+    /// composites a show. Grown when a show needs more, never shrunk; see
+    /// [`Routed`].
+    routed: Vec<Routed>,
+    /// The pipelines that combine a routed composition's buses into its
+    /// picture, once one has been made.
+    routed_pipelines: Option<[vk::Pipeline; blend::BLEND_MODE_COUNT]>,
     /// The one-by-one white texture a quad with no image of its own uses.
     ///
     /// Not a placeholder: white is the identity for the shader's multiply, so a
@@ -666,6 +767,11 @@ struct BusUpload {
     keeps: Vec<Option<usize>>,
     /// The quads that combine the buses into the composition.
     combine: Vec<DrawRun>,
+    /// The same, for each composition the routing matrix asks for. As many
+    /// as this frame needs; kept beyond that so a frame allocates nothing.
+    routed: Vec<RoutedUpload>,
+    /// How many of `routed` this frame uses.
+    routed_count: usize,
 }
 
 impl BusUpload {
@@ -683,6 +789,22 @@ impl BusUpload {
         self.masks.clear();
         self.keeps.clear();
         self.combine.clear();
+        for routed in &mut self.routed {
+            routed.clear();
+        }
+        self.routed_count = 0;
+    }
+
+    /// Gives every routed composition a span for each stretch the whole one
+    /// has opened on a bus, so the two stay one for one.
+    fn follow_steps(&mut self, slot: usize) {
+        let steps = self.steps[slot].len();
+        for routed in self.routed.iter_mut().take(self.routed_count) {
+            while routed.spans[slot].len() < steps {
+                let first = routed.runs[slot].len();
+                routed.spans[slot].push((first, 0));
+            }
+        }
     }
 }
 
@@ -1169,6 +1291,9 @@ impl OffscreenTarget {
             warned_about_blend: false,
             composition: None,
             bound_buses: [None; BUS_COUNT],
+            bound_routed: [BoundRouted::default(); MAX_ROUTED_COMPOSITIONS],
+            routed: Vec::new(),
+            routed_pipelines: None,
             default_texture,
             textures: BTreeMap::new(),
             generated: None,
@@ -1239,6 +1364,58 @@ impl OffscreenTarget {
             reopened,
             pipelines,
         });
+        Ok(())
+    }
+
+    /// Makes as many routed compositions as this frame needs, once each.
+    ///
+    /// After the buses, whose render pass the images are made against.
+    fn ensure_routed(&mut self, context: &VulkanContext, wanted: usize) -> Result<(), VulkanError> {
+        let wanted = wanted.min(MAX_ROUTED_COMPOSITIONS);
+        if wanted > 0 && self.routed_pipelines.is_none() {
+            // The combine into a routed composition's picture, which writes
+            // colour and leaves alpha as the clear left it, opaque, exactly as
+            // the whole composition's does — so a piece of one lands on a wall
+            // as a piece of the whole one would. Built against the buses'
+            // render pass, which is the one these pictures are drawn through.
+            if let Some(render_pass) = self.buses.as_ref().map(|buses| buses.render_pass) {
+                self.routed_pipelines = Some(Self::build_pipelines(
+                    context.device(),
+                    render_pass,
+                    self.shader,
+                    self.pipeline_layout,
+                    self.size,
+                    self.advanced_blend,
+                    false,
+                )?);
+            }
+        }
+        while self.routed.len() < wanted {
+            let Some(render_pass) = self.buses.as_ref().map(|buses| buses.render_pass) else {
+                return Ok(());
+            };
+            let mut images = Vec::with_capacity(BUS_COUNT + 1);
+            for _ in 0..=BUS_COUNT {
+                images.push(Self::create_sampled_image(
+                    context,
+                    render_pass,
+                    self.size,
+                    self.descriptor_pool,
+                    self.descriptor_layout,
+                    self.sampler,
+                )?);
+            }
+            let composition = images.pop().ok_or(VulkanError::Call {
+                operation: "building a routed composition",
+                result: vk::Result::ERROR_INITIALIZATION_FAILED,
+            })?;
+            let buses: [SampledImage; BUS_COUNT] =
+                images.try_into().map_err(|_| VulkanError::Call {
+                    operation: "building a routed composition's buses",
+                    result: vk::Result::ERROR_INITIALIZATION_FAILED,
+                })?;
+            self.routed.push(Routed { buses, composition });
+        }
         Ok(())
     }
 
@@ -1721,7 +1898,11 @@ impl OffscreenTarget {
                 .key()
                 .and_then(|key| self.textures.get(&key))
                 .map_or(TextureLayout::Rgba, |bound| bound.texture.layout()),
-            TextureRef::None | TextureRef::Composition | TextureRef::Bus(_) => TextureLayout::Rgba,
+            TextureRef::None
+            | TextureRef::Composition
+            | TextureRef::Bus(_)
+            | TextureRef::Routed(_)
+            | TextureRef::RoutedBus(..) => TextureLayout::Rgba,
         }
     }
 
@@ -1755,7 +1936,25 @@ impl OffscreenTarget {
                 || self.bound_buses[bus_index(route)].unwrap_or(self.default_texture.set),
                 |buses| buses.images[bus_index(route)].set,
             ),
+            // Only an output names these, through the sets it was given; one
+            // it was not given draws flat, as an unbound composition does.
+            TextureRef::Routed(at) => self
+                .bound_routed_at(at)
+                .and_then(|bound| bound.composition)
+                .unwrap_or(self.default_texture.set),
+            TextureRef::RoutedBus(at, route) => self
+                .bound_routed_at(at)
+                .and_then(|bound| bound.buses[bus_index(route)])
+                .unwrap_or(self.default_texture.set),
         }
+    }
+
+    /// What this output was given for routed composition `at`, counting from
+    /// one as the routing plan does.
+    fn bound_routed_at(&self, at: u8) -> Option<&BoundRouted> {
+        usize::from(at)
+            .checked_sub(1)
+            .and_then(|index| self.bound_routed.get(index))
     }
 
     /// Writes one quad into the instance buffer at `index`.
@@ -1839,6 +2038,15 @@ impl OffscreenTarget {
         let mut upload = std::mem::take(&mut self.upload);
         upload.clear();
 
+        // The compositions the routing matrix asks for beside the whole one,
+        // as many as there are images for. Each takes the draws of its own
+        // layers out of the same instances the whole one is drawn from.
+        let routed_count = scene.routed_count().min(self.routed.len());
+        while upload.routed.len() < routed_count {
+            upload.routed.push(RoutedUpload::default());
+        }
+        upload.routed_count = routed_count;
+
         let quads = scene.quads();
         // Three instances are held back for the combine, which is the one thing
         // that must always fit.
@@ -1875,6 +2083,14 @@ impl OffscreenTarget {
         let m_carries_a_layer = quads
             .iter()
             .any(|quad| quad.route == Route::M && gains.m > 0.0);
+        // And the same for each routed composition, which may have none of
+        // the layers on M that the whole one has.
+        for (at, routed) in upload.routed.iter_mut().take(routed_count).enumerate() {
+            routed.m_carries_a_layer = gains.m > 0.0
+                && quads.iter().any(|quad| {
+                    quad.route == Route::M && (scene.routed_mask(quad.layer_id) >> at) & 1 == 1
+                });
+        }
 
         for bus in [Route::A, Route::B, Route::M] {
             if gains.for_route(bus) <= 0.0 {
@@ -1913,6 +2129,25 @@ impl OffscreenTarget {
                             count: 1,
                         },
                     );
+                    // A routed composition carrying a layer on M is seeded
+                    // with its own sides, from the same instance: the seed is
+                    // the whole canvas at the side's gain whichever picture it
+                    // is drawn from.
+                    upload.follow_steps(slot);
+                    let first = u32::try_from(index).unwrap_or(u32::MAX);
+                    for (at, routed) in upload.routed.iter_mut().take(routed_count).enumerate() {
+                        if routed.m_carries_a_layer && routed.drew(bus_index(side)) {
+                            routed.extend(
+                                slot,
+                                DrawRun {
+                                    set: self.routed[at].buses[bus_index(side)].set,
+                                    pipeline: bus_pipelines[blend::index_of(BlendMode::Add)],
+                                    first,
+                                    count: 1,
+                                },
+                            );
+                        }
+                    }
                     index += 1;
                 }
             }
@@ -1927,6 +2162,8 @@ impl OffscreenTarget {
                 let passes = quad
                     .layer_id
                     .map_or(&[][..], |layer_id| scene.effects(layer_id));
+                // Which routed compositions this layer is in.
+                let mask = scene.routed_mask(quad.layer_id);
                 // A chain with nowhere to run is no chain: the scratch is made
                 // before the upload on any frame that has one, so this is only
                 // false when the layer has no effects at all.
@@ -1975,17 +2212,17 @@ impl OffscreenTarget {
                         // inside another. So the composite begins a stretch of
                         // its own, and whatever follows it on this bus joins
                         // that stretch.
-                        Self::begin_step(
-                            &mut upload,
-                            slot,
-                            chain,
-                            DrawRun {
-                                set: scratch_set,
-                                pipeline,
-                                first: u32::try_from(index).unwrap_or(u32::MAX),
-                                count: 1,
-                            },
-                        );
+                        let run = DrawRun {
+                            set: scratch_set,
+                            pipeline,
+                            first: u32::try_from(index).unwrap_or(u32::MAX),
+                            count: 1,
+                        };
+                        Self::begin_step(&mut upload, slot, chain, run);
+                        // The chain runs once; every composition this layer
+                        // is in composites its result, while it is still in
+                        // the scratch.
+                        Self::route_draw(&mut upload, slot, mask, run);
                     }
                     None => {
                         let mut drawn = *quad;
@@ -1995,16 +2232,14 @@ impl OffscreenTarget {
                         // SAFETY: `index` is below `room`, which is below
                         // `MAX_QUADS`.
                         unsafe { self.write_instance(index, &drawn, false) };
-                        Self::extend_step(
-                            &mut upload,
-                            slot,
-                            DrawRun {
-                                set,
-                                pipeline,
-                                first: u32::try_from(index).unwrap_or(u32::MAX),
-                                count: 1,
-                            },
-                        );
+                        let run = DrawRun {
+                            set,
+                            pipeline,
+                            first: u32::try_from(index).unwrap_or(u32::MAX),
+                            count: 1,
+                        };
+                        Self::extend_step(&mut upload, slot, run);
+                        Self::route_draw(&mut upload, slot, mask, run);
                     }
                 }
                 index += 1;
@@ -2031,6 +2266,11 @@ impl OffscreenTarget {
             &[(Route::A, gains.a), (Route::B, gains.b)]
         };
 
+        // Each of the three combine quads is written once, the first time one
+        // is wanted, and shared by every composition that combines that bus:
+        // it is the whole canvas at the bus's gain whichever picture it reads.
+        // Three at most, which is the room held back.
+        let mut written: [Option<u32>; BUS_COUNT] = [None; BUS_COUNT];
         for &(bus, gain) in combining {
             // Exactly the buses that were drawn, which is what stops the
             // combine sampling an image this frame never wrote.
@@ -2041,23 +2281,37 @@ impl OffscreenTarget {
             // Added rather than composited: two finished pictures mixed by the
             // crossfader, and M alone when it is carrying the show, where over
             // opaque black the two are the same thing.
-            let blend_mode = BlendMode::Add;
-
-            let mut quad = Quad::whole_canvas();
-            quad.texture = TextureRef::Bus(bus);
-            quad.blend = blend_mode;
-            // The gain scales the colour; alpha stays coverage.
-            quad.colour = [gain, gain, gain, 1.0];
-
-            // SAFETY: at most `BUS_COUNT` of these, in the room held back.
-            unsafe { self.write_instance(index, &quad, true) };
+            let first = self.combine_instance(&mut written, &mut index, bus, gain);
             upload.combine.push(DrawRun {
-                set: self.set_for(quad.texture),
-                pipeline: self.pipelines[blend::index_of(quad.blend)],
-                first: u32::try_from(index).unwrap_or(u32::MAX),
+                set: self.set_for(TextureRef::Bus(bus)),
+                pipeline: self.pipelines[blend::index_of(BlendMode::Add)],
+                first,
                 count: 1,
             });
-            index += 1;
+        }
+
+        // And each routed composition into its own picture, by the same rule
+        // applied to its own buses.
+        if let Some(opaque) = self.routed_pipelines {
+            for at in 0..routed_count {
+                let combining: &[(Route, f32)] = if upload.routed[at].m_carries_a_layer {
+                    &[(Route::M, 1.0)]
+                } else {
+                    &[(Route::A, gains.a), (Route::B, gains.b)]
+                };
+                for &(bus, gain) in combining {
+                    if !upload.routed[at].drew(bus_index(bus)) {
+                        continue;
+                    }
+                    let first = self.combine_instance(&mut written, &mut index, bus, gain);
+                    upload.routed[at].combine.push(DrawRun {
+                        set: self.routed[at].buses[bus_index(bus)].set,
+                        pipeline: opaque[blend::index_of(BlendMode::Add)],
+                        first,
+                        count: 1,
+                    });
+                }
+            }
         }
 
         self.last_quad_count = quads.len().min(room);
@@ -2198,6 +2452,43 @@ impl OffscreenTarget {
             first,
             count: 1,
         });
+    }
+
+    /// Hands a draw the whole composition has just taken to every routed
+    /// composition the layer is in, in the stretch the whole one is in.
+    fn route_draw(upload: &mut BusUpload, slot: usize, mask: u8, run: DrawRun) {
+        upload.follow_steps(slot);
+        let count = upload.routed_count;
+        for (at, routed) in upload.routed.iter_mut().take(count).enumerate() {
+            if (mask >> at) & 1 == 1 {
+                routed.extend(slot, run);
+            }
+        }
+    }
+
+    /// The instance that combines one bus at its gain, written the first time
+    /// a composition asks for it.
+    fn combine_instance(
+        &self,
+        written: &mut [Option<u32>; BUS_COUNT],
+        index: &mut usize,
+        bus: Route,
+        gain: f32,
+    ) -> u32 {
+        if let Some(first) = written[bus_index(bus)] {
+            return first;
+        }
+        let mut quad = Quad::whole_canvas();
+        quad.texture = TextureRef::Bus(bus);
+        quad.blend = BlendMode::Add;
+        // The gain scales the colour; alpha stays coverage.
+        quad.colour = [gain, gain, gain, 1.0];
+        // SAFETY: at most `BUS_COUNT` of these, in the room held back.
+        unsafe { self.write_instance(*index, &quad, true) };
+        let first = u32::try_from(*index).unwrap_or(u32::MAX);
+        written[bus_index(bus)] = Some(first);
+        *index += 1;
+        first
     }
 
     /// Says once that a blend mode cannot be drawn as configured.
@@ -2355,8 +2646,18 @@ impl OffscreenTarget {
         // buses, the scratch and the echoes' memories. Those used to be left
         // out, so a canvas that had made its buses and scratch could not hold
         // its last five textures.
-        let count = u32::try_from(MAX_TEXTURES + 1 + BUS_COUNT + SCRATCH_COUNT + MAX_ECHOES)
-            .unwrap_or(u32::MAX);
+        //
+        // And the routed compositions: four images each on the compositor, and
+        // as many sets on an output that samples them.
+        let count = u32::try_from(
+            MAX_TEXTURES
+                + 1
+                + BUS_COUNT
+                + SCRATCH_COUNT
+                + MAX_ECHOES
+                + MAX_ROUTED_COMPOSITIONS * (BUS_COUNT + 1),
+        )
+        .unwrap_or(u32::MAX);
         let sizes = [
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLED_IMAGE)
@@ -3229,6 +3530,7 @@ impl OffscreenTarget {
     /// Returns [`VulkanError::Call`] naming what failed.
     pub fn compose(&mut self, context: &VulkanContext, scene: &Scene) -> Result<(), VulkanError> {
         self.ensure_buses(context)?;
+        self.ensure_routed(context, scene.routed_count())?;
         if scene.has_effects() {
             // Only here, and only once. A show with no effects in it never
             // allocates a scratch image, which is what makes an empty chain
@@ -3381,8 +3683,9 @@ impl OffscreenTarget {
             // Nothing to draw, and nothing samples it: the combine quad for an
             // empty bus is not there either.
             let mut opened = false;
+            let mut routed_opened = [false; MAX_ROUTED_COMPOSITIONS];
 
-            for step in &self.upload.steps[slot] {
+            for (at_step, step) in self.upload.steps[slot].iter().enumerate() {
                 if let Some(chain) = step.chain {
                     // Outside the bus's render pass, because a render pass
                     // cannot begin inside another one.
@@ -3415,6 +3718,49 @@ impl OffscreenTarget {
                     device.cmd_end_render_pass(self.command_buffer);
                 }
                 opened = true;
+
+                // Then each routed composition's share of the same stretch,
+                // while a chain's result is still in the scratch.
+                for (at, routed) in self
+                    .upload
+                    .routed
+                    .iter()
+                    .take(self.upload.routed_count)
+                    .enumerate()
+                {
+                    let Some(&(first, count)) = routed.spans[slot].get(at_step) else {
+                        continue;
+                    };
+                    let Some(target) = self.routed.get(at) else {
+                        continue;
+                    };
+                    if count == 0 {
+                        continue;
+                    }
+                    let begin = vk::RenderPassBeginInfo::default()
+                        .render_pass(if routed_opened[at] {
+                            buses.reopened
+                        } else {
+                            buses.render_pass
+                        })
+                        .framebuffer(target.buses[slot].framebuffer)
+                        .render_area(vk::Rect2D {
+                            offset: vk::Offset2D { x: 0, y: 0 },
+                            extent: self.size,
+                        })
+                        .clear_values(&bus_clear);
+                    // SAFETY: as above.
+                    unsafe {
+                        device.cmd_begin_render_pass(
+                            self.command_buffer,
+                            &begin,
+                            vk::SubpassContents::INLINE,
+                        );
+                        self.record_runs(device, &routed.runs[slot][first..first + count]);
+                        device.cmd_end_render_pass(self.command_buffer);
+                    }
+                    routed_opened[at] = true;
+                }
             }
         }
 
@@ -3440,6 +3786,37 @@ impl OffscreenTarget {
             device.cmd_begin_render_pass(self.command_buffer, &begin, vk::SubpassContents::INLINE);
             self.record_runs(device, &self.upload.combine);
             device.cmd_end_render_pass(self.command_buffer);
+        }
+
+        // Each routed composition into its own picture. Cleared to the same
+        // opaque black even when none of its buses was drawn, so a wall whose
+        // layers are all dark is black rather than the last frame.
+        for (routed, target) in self
+            .upload
+            .routed
+            .iter()
+            .take(self.upload.routed_count)
+            .zip(&self.routed)
+        {
+            let begin = vk::RenderPassBeginInfo::default()
+                .render_pass(buses.render_pass)
+                .framebuffer(target.composition.framebuffer)
+                .render_area(vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent: self.size,
+                })
+                .clear_values(&clear_values);
+            // SAFETY: as above; its buses were left ready to be sampled by
+            // their own render pass.
+            unsafe {
+                device.cmd_begin_render_pass(
+                    self.command_buffer,
+                    &begin,
+                    vk::SubpassContents::INLINE,
+                );
+                self.record_runs(device, &routed.combine);
+                device.cmd_end_render_pass(self.command_buffer);
+            }
         }
 
         self.record_readback(device);
@@ -4585,6 +4962,70 @@ impl OffscreenTarget {
         }
     }
 
+    /// Returns the views of this target's routed compositions, for another
+    /// target. Empty past the ones that have been made.
+    #[must_use]
+    pub fn routed_views(&self) -> [RoutedSource; MAX_ROUTED_COMPOSITIONS] {
+        std::array::from_fn(|at| {
+            self.routed
+                .get(at)
+                .map_or_else(RoutedSource::default, |routed| RoutedSource {
+                    view: Some(routed.composition.view),
+                    buses: std::array::from_fn(|bus| Some(routed.buses[bus].view)),
+                })
+        })
+    }
+
+    /// Points this target's routed quads at another target's routed
+    /// compositions, through sets of its own, as [`bind_buses`] does for the
+    /// buses.
+    ///
+    /// [`bind_buses`]: Self::bind_buses
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VulkanError`] when a descriptor set cannot be allocated.
+    pub fn bind_routed(
+        &mut self,
+        device: &ash::Device,
+        routed: &[RoutedSource; MAX_ROUTED_COMPOSITIONS],
+        sampler: vk::Sampler,
+    ) -> Result<(), VulkanError> {
+        for (at, source) in routed.iter().enumerate() {
+            let views = std::iter::once((source.view, None)).chain(
+                source
+                    .buses
+                    .iter()
+                    .enumerate()
+                    .map(|(bus, view)| (*view, Some(bus))),
+            );
+            for (view, bus) in views {
+                let Some(view) = view else {
+                    continue;
+                };
+                let bound = &mut self.bound_routed[at];
+                let slot = match bus {
+                    None => &mut bound.composition,
+                    Some(bus) => &mut bound.buses[bus],
+                };
+                let set = match *slot {
+                    Some(set) => set,
+                    None => {
+                        let set = Self::allocate_empty_set(
+                            device,
+                            self.descriptor_pool,
+                            self.descriptor_layout,
+                        )?;
+                        *slot = Some(set);
+                        set
+                    }
+                };
+                point_set_at_image(device, set, view, sampler);
+            }
+        }
+        Ok(())
+    }
+
     /// Points this target's bus quads at another target's bus images.
     ///
     /// A piece may take its rectangle out of a bus rather than out of the
@@ -4850,6 +5291,27 @@ impl OffscreenTarget {
                 device.destroy_shader_module(scratch.shader, None);
                 device.destroy_sampler(scratch.sampler, None);
                 for image in scratch.images {
+                    device.destroy_framebuffer(image.framebuffer, None);
+                    device.destroy_image_view(image.view, None);
+                    device.destroy_image(image.image, None);
+                    device.free_memory(image.memory, None);
+                }
+            }
+        }
+
+        // The routed compositions before the buses, whose render pass their
+        // framebuffers were made against.
+        if let Some(pipelines) = self.routed_pipelines.take() {
+            for pipeline in pipelines {
+                // SAFETY: the caller has waited for the device to be idle.
+                unsafe { device.destroy_pipeline(pipeline, None) };
+            }
+        }
+        for routed in self.routed.drain(..) {
+            // SAFETY: the caller has waited for the device to be idle. The
+            // descriptor sets go with the pool, below.
+            unsafe {
+                for image in routed.buses.into_iter().chain([routed.composition]) {
                     device.destroy_framebuffer(image.framebuffer, None);
                     device.destroy_image_view(image.view, None);
                     device.destroy_image(image.image, None);
@@ -5186,11 +5648,13 @@ impl OutputBackend for VulkanOffscreenBackend {
                 view,
                 sampler,
                 buses,
+                routed,
             } => {
                 let device = self.context.device().clone();
                 self.target
                     .bind_composition(&device, view, sampler)
                     .and_then(|()| self.target.bind_buses(&device, buses, sampler))
+                    .and_then(|()| self.target.bind_routed(&device, &routed, sampler))
                     .map_err(|error| BackendError::UploadFailed {
                         name: self.name.clone(),
                         reason: error.to_string(),
@@ -5396,6 +5860,10 @@ impl Compositor for VulkanOffscreenBackend {
             // against — the same thing every piece does until there is a
             // picture.
             buses: self.target.bus_views(),
+            // And the routed compositions, as many as have been made. A piece
+            // naming one that is not here yet draws flat for a frame, as
+            // every piece does before the first one.
+            routed: self.target.routed_views(),
         }
     }
 
@@ -8080,6 +8548,213 @@ mod tests {
                 "crossfader at {position}"
             );
         }
+    }
+
+    /// A compositor and an output on one device, the output bound to it.
+    fn routed_pair(side: u32) -> Option<(VulkanOffscreenBackend, VulkanOffscreenBackend)> {
+        let context = shared_context()?;
+        let composition =
+            VulkanOffscreenBackend::on(Arc::clone(&context), "Composition", mode(side, side))
+                .expect("opens the composition");
+        let output = VulkanOffscreenBackend::on(Arc::clone(&context), "Wall", mode(side, side))
+            .expect("opens the output");
+        Some((composition, output))
+    }
+
+    /// What a wall shows of one composition: a piece over the whole output
+    /// taking the whole of `texture`, read at a point.
+    fn through_a_piece(
+        composition: &VulkanOffscreenBackend,
+        output: &mut VulkanOffscreenBackend,
+        texture: TextureRef,
+        x: u32,
+        y: u32,
+    ) -> [u8; 4] {
+        output
+            .bind_composition(composition.source())
+            .expect("binds the composition");
+        let mut piece = quad_at(-1.0, -1.0, 1.0, 1.0, [1.0, 1.0, 1.0, 1.0]);
+        piece.layer_id = None;
+        piece.texture = texture;
+        let mut pieces = Scene::new();
+        pieces.push(piece);
+        output
+            .present(FrameRequest { index: 0 }, &pieces)
+            .expect("draws its piece");
+        output.read_pixel(x, y).expect("reads")
+    }
+
+    /// A routing plan of the given compositions, by their layers.
+    fn routing(compositions: Vec<Vec<LayerId>>) -> ovs_types::config::RoutingPlan {
+        ovs_types::config::RoutingPlan {
+            compositions,
+            pieces: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_routed_composition_holds_its_own_layers_and_no_others() {
+        let _gpu = crate::vulkan::one_gpu_at_a_time();
+        // The owner, 2026-11-28: a name on piece 3 and on no other. Red over
+        // the whole canvas and green over its right half, both on M; the
+        // routed composition has the red one alone, so its right half is red
+        // where the whole show's is green.
+        let Some((mut composition, mut output)) = routed_pair(32) else {
+            return;
+        };
+        let red = quad_at(-1.0, -1.0, 1.0, 1.0, RED);
+        let green = quad_at(0.0, -1.0, 1.0, 1.0, [0.0, 1.0, 0.0, 1.0]);
+        let mut scene = Scene::new();
+        scene.push(red);
+        scene.push(green);
+        scene.set_gains(gains(0.0, 1.0));
+        scene.set_routing(&routing(vec![vec![red.layer_id.expect("a layer")]]));
+        composition
+            .compose(FrameRequest { index: 0 }, &scene)
+            .expect("composes");
+
+        assert_eq!(
+            through_a_piece(&composition, &mut output, TextureRef::Composition, 24, 16),
+            [0, 255, 0, 255],
+            "the whole show has the green layer"
+        );
+        assert_eq!(
+            through_a_piece(&composition, &mut output, TextureRef::Routed(1), 24, 16),
+            [255, 0, 0, 255],
+            "the routed one does not"
+        );
+        assert_eq!(
+            through_a_piece(&composition, &mut output, TextureRef::Routed(1), 8, 16),
+            [255, 0, 0, 255],
+            "and has the red one"
+        );
+        assert_eq!(
+            through_a_piece(
+                &composition,
+                &mut output,
+                TextureRef::RoutedBus(1, Route::M),
+                24,
+                16
+            ),
+            [255, 0, 0, 255],
+            "a monitor of its bus shows its layers too"
+        );
+    }
+
+    #[test]
+    fn a_layer_with_effects_reaches_every_composition_it_is_in() {
+        let _gpu = crate::vulkan::one_gpu_at_a_time();
+        // One run of the chain, composited into each composition the layer is
+        // in while the result is still in the scratch. Red inverted is cyan;
+        // the green layer after it is left out of the routed composition.
+        let Some((mut composition, mut output)) = routed_pair(32) else {
+            return;
+        };
+        let red = quad_at(-1.0, -1.0, 1.0, 1.0, RED);
+        let green = quad_at(0.0, -1.0, 1.0, 1.0, [0.0, 1.0, 0.0, 1.0]);
+        let mut scene = Scene::new();
+        scene.push(red);
+        scene.push(green);
+        scene.set_effects(
+            red.layer_id.expect("a layer"),
+            &effect_at("ovs.invert", 1, &[("on", ParameterValue::Bool(true))]),
+        );
+        scene.set_gains(gains(0.0, 1.0));
+        scene.set_routing(&routing(vec![vec![red.layer_id.expect("a layer")]]));
+        composition
+            .compose(FrameRequest { index: 0 }, &scene)
+            .expect("composes");
+
+        assert_eq!(
+            through_a_piece(&composition, &mut output, TextureRef::Composition, 8, 16),
+            [0, 255, 255, 255],
+            "the whole show has it inverted"
+        );
+        assert_eq!(
+            through_a_piece(&composition, &mut output, TextureRef::Routed(1), 8, 16),
+            [0, 255, 255, 255],
+            "and so does the routed one"
+        );
+        assert_eq!(
+            through_a_piece(&composition, &mut output, TextureRef::Routed(1), 24, 16),
+            [0, 255, 255, 255],
+            "without the green layer drawn after it"
+        );
+        assert_eq!(
+            through_a_piece(&composition, &mut output, TextureRef::Composition, 24, 16),
+            [0, 255, 0, 255],
+        );
+    }
+
+    #[test]
+    fn a_routed_composition_without_the_layers_on_m_mixes_its_own_sides() {
+        let _gpu = crate::vulkan::one_gpu_at_a_time();
+        // The whole show has a layer on M, so its A is seeded into M and M is
+        // the picture. A composition without that layer has nothing on M: it
+        // is its sides at the crossfader, as any show with nothing on M is.
+        let Some((mut composition, mut output)) = routed_pair(32) else {
+            return;
+        };
+        let mut red = on_bus(Route::A, RED);
+        red.layer_id = Some(LayerId::new());
+        let blue = quad_at(-1.0, -1.0, 0.0, 1.0, [0.0, 0.0, 1.0, 1.0]);
+        let mut scene = Scene::new();
+        scene.push(red);
+        scene.push(blue);
+        scene.set_gains(gains(0.0, 1.0));
+        scene.set_routing(&routing(vec![vec![red.layer_id.expect("a layer")]]));
+        composition
+            .compose(FrameRequest { index: 0 }, &scene)
+            .expect("composes");
+
+        assert_eq!(
+            through_a_piece(&composition, &mut output, TextureRef::Composition, 8, 16),
+            [0, 0, 255, 255],
+            "the whole show has M over its left half"
+        );
+        assert_eq!(
+            through_a_piece(&composition, &mut output, TextureRef::Composition, 24, 16),
+            [255, 0, 0, 255],
+            "and A under it"
+        );
+        assert_eq!(
+            through_a_piece(&composition, &mut output, TextureRef::Routed(1), 8, 16),
+            [255, 0, 0, 255],
+            "the routed one is A alone"
+        );
+    }
+
+    #[test]
+    fn a_routed_composition_with_none_of_its_layers_drawn_is_black() {
+        let _gpu = crate::vulkan::one_gpu_at_a_time();
+        // A wall whose only layer is dark this frame shows black, not the
+        // picture it had a frame ago.
+        let Some((mut composition, mut output)) = routed_pair(32) else {
+            return;
+        };
+        let red = quad_at(-1.0, -1.0, 1.0, 1.0, RED);
+        let mut scene = Scene::new();
+        scene.push(red);
+        scene.set_gains(gains(0.0, 1.0));
+        scene.set_routing(&routing(vec![vec![red.layer_id.expect("a layer")]]));
+        composition
+            .compose(FrameRequest { index: 0 }, &scene)
+            .expect("composes");
+        assert_eq!(
+            through_a_piece(&composition, &mut output, TextureRef::Routed(1), 16, 16),
+            [255, 0, 0, 255]
+        );
+
+        let mut dark = Scene::new();
+        dark.set_gains(gains(0.0, 1.0));
+        dark.set_routing(&routing(vec![vec![red.layer_id.expect("a layer")]]));
+        composition
+            .compose(FrameRequest { index: 1 }, &dark)
+            .expect("composes");
+        assert_eq!(
+            through_a_piece(&composition, &mut output, TextureRef::Routed(1), 16, 16),
+            [0, 0, 0, 255]
+        );
     }
 
     #[test]

@@ -21,7 +21,7 @@
 //! and routing are real and tested, and only the pixels inside each quad are
 //! provisional.
 
-use ovs_types::config::{BlendMode, Layer, Route, Show};
+use ovs_types::config::{BlendMode, Layer, Route, RoutingPlan, Show, MAX_ROUTED_COMPOSITIONS};
 use ovs_types::geometry::{AnchorPoint, SizePx, Transform2D};
 use std::collections::BTreeMap;
 
@@ -65,6 +65,14 @@ pub enum TextureRef {
     ///
     /// What every piece samples, and the only thing an output draws.
     Composition,
+    /// One of the compositions the routing matrix asks for beside the whole
+    /// one: the layers some pieces show and no others.
+    ///
+    /// Numbered from one as [`ovs_types::config::RoutingPlan`] numbers them;
+    /// nought is [`TextureRef::Composition`], and a quad never names it here.
+    Routed(u8),
+    /// One bus of a routed composition, for a piece that is a monitor of it.
+    RoutedBus(u8, Route),
     /// The commissioning test pattern, which belongs to no layer and no item.
     TestPattern,
     /// The System screen, as the process that draws it last painted it.
@@ -123,7 +131,7 @@ impl TextureRef {
     /// darken every soft edge in it.
     #[must_use]
     pub const fn is_bus(self) -> bool {
-        matches!(self, Self::Bus(_))
+        matches!(self, Self::Bus(_) | Self::RoutedBus(..))
     }
 
     /// Returns which texture this quad samples, if any.
@@ -136,8 +144,12 @@ impl TextureRef {
             Self::Console => Some(TextureKey::Console),
             // Neither is a texture the compositor holds: one is the
             // composition, the others are the buses, and both are bound
-            // directly.
-            Self::None | Self::Composition | Self::Bus(_) => None,
+            // directly. The routed ones likewise.
+            Self::None
+            | Self::Composition
+            | Self::Bus(_)
+            | Self::Routed(_)
+            | Self::RoutedBus(..) => None,
         }
     }
 }
@@ -332,6 +344,12 @@ pub struct Scene {
     passes: Vec<EffectPass>,
     /// Which stretch of `passes` belongs to which layer.
     chains: Vec<LayerChain>,
+    /// The layers of each composition the routing matrix asks for beside the
+    /// whole one, as [`RoutingPlan::compositions`] lists them.
+    ///
+    /// Empty for every show that does not use the matrix, and then the
+    /// compositor draws exactly the one composition it always did.
+    routed: Vec<Vec<LayerId>>,
 }
 
 /// Where one layer's chain sits in the scene's pass list.
@@ -396,6 +414,47 @@ impl Scene {
         self.quads.clear();
         self.passes.clear();
         self.chains.clear();
+        self.routed.clear();
+    }
+
+    /// Takes the compositions a frame needs beside the whole one.
+    ///
+    /// Copied into lists this scene keeps rather than borrowed, so a frame
+    /// whose routing has not changed allocates nothing.
+    ///
+    /// Never more than [`MAX_ROUTED_COMPOSITIONS`]: a show needing more is
+    /// refused before it gets here, and the limit is what lets a quad's
+    /// compositions be a byte.
+    pub fn set_routing(&mut self, plan: &RoutingPlan) {
+        let wanted = plan.compositions.len().min(MAX_ROUTED_COMPOSITIONS);
+        self.routed.truncate(wanted);
+        for (at, layers) in plan.compositions.iter().take(wanted).enumerate() {
+            match self.routed.get_mut(at) {
+                Some(kept) => kept.clone_from(layers),
+                None => self.routed.push(layers.clone()),
+            }
+        }
+    }
+
+    /// How many compositions this frame needs beside the whole one.
+    #[must_use]
+    pub fn routed_count(&self) -> usize {
+        self.routed.len()
+    }
+
+    /// Which of those a quad of this layer is drawn into, one bit each: bit
+    /// `n - 1` for composition `n`.
+    ///
+    /// A quad of no layer — the composition's test pattern — is in every one
+    /// of them, because a pattern that is a test of the mapping has to reach
+    /// every wall.
+    #[must_use]
+    pub fn routed_mask(&self, layer: Option<LayerId>) -> u8 {
+        self.routed
+            .iter()
+            .enumerate()
+            .filter(|(_, layers)| layer.is_none_or(|layer| layers.contains(&layer)))
+            .fold(0, |mask, (at, _)| mask | (1 << at))
     }
 
     /// Gives one layer an effect chain for this frame.

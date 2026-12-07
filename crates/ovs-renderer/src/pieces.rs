@@ -22,7 +22,7 @@
 //! wrong is the failure an operator sees as content on the wrong wall or half a
 //! wall dark, so it is worth being able to test on a machine with no GPU.
 
-use ovs_types::config::{BlendMode, Piece, PieceSource, Route, Show};
+use ovs_types::config::{BlendMode, Piece, PieceSource, Route, RoutingPlan, Show};
 use ovs_types::geometry::{AnchorPoint, RectPx, SizePx};
 use ovs_types::id::{OutputId, PieceId};
 
@@ -182,6 +182,21 @@ impl OutputMapping {
     /// piece overlaps an earlier one. Disabled pieces, pieces belonging to other
     /// outputs and pieces that would draw nothing are all skipped.
     pub fn build(&mut self, show: &Show, output_id: OutputId, output: SizePx) {
+        self.build_routed(show, &show.routing_plan(), output_id, output);
+    }
+
+    /// The same, with the routing already worked out.
+    ///
+    /// What the render loop calls: it works the plan out once a pass, for the
+    /// compositor and every output together, so that a piece and the
+    /// composition it names are numbered from the same reading of the show.
+    pub fn build_routed(
+        &mut self,
+        show: &Show,
+        plan: &RoutingPlan,
+        output_id: OutputId,
+        output: SizePx,
+    ) {
         self.pieces.clear();
         self.output_id = Some(output_id);
 
@@ -203,7 +218,7 @@ impl OutputMapping {
         ordered.sort_by_key(|piece| piece.order);
 
         for piece in ordered {
-            let mapped = map_piece(piece, composition, output);
+            let mapped = map_piece(piece, composition, output, plan.composition_of(piece.id));
             // A turned piece is skipped only for being empty, never for being
             // off screen: its rectangle is the unturned one, and a piece placed
             // just past an edge can turn back into view.
@@ -216,7 +231,11 @@ impl OutputMapping {
 }
 
 /// Converts one piece's pixel rectangles into normalised coordinates.
-fn map_piece(piece: &Piece, composition: SizePx, output: SizePx) -> MappedPiece {
+///
+/// `routed` is which composition the piece takes its rectangle out of: nought
+/// for the whole one, and otherwise the one the routing matrix made for the
+/// layers this piece shows.
+fn map_piece(piece: &Piece, composition: SizePx, output: SizePx, routed: usize) -> MappedPiece {
     let source = normalise_source(piece.source_rect, composition);
     let dest = normalise_dest(piece.dest_rect, output);
 
@@ -225,9 +244,16 @@ fn map_piece(piece: &Piece, composition: SizePx, output: SizePx) -> MappedPiece 
         // Which picture this rectangle is taken out of. The composition unless
         // the piece says otherwise, which is what every document written before
         // pieces had a source says (owner, 2026-09-23).
-        texture: match piece.source {
-            PieceSource::Composition => TextureRef::Composition,
-            PieceSource::Bus { route } => TextureRef::Bus(route),
+        //
+        // And out of which composition: the whole one, unless the routing
+        // matrix keeps some layers off this piece. A monitor of a bus is the
+        // same bus of that composition, so it shows what this piece's wall
+        // would get rather than the whole show's.
+        texture: match (piece.source, u8::try_from(routed).ok().filter(|at| *at > 0)) {
+            (PieceSource::Composition, None) => TextureRef::Composition,
+            (PieceSource::Composition, Some(at)) => TextureRef::Routed(at),
+            (PieceSource::Bus { route }, None) => TextureRef::Bus(route),
+            (PieceSource::Bus { route }, Some(at)) => TextureRef::RoutedBus(at, route),
         },
         source_left: source.0,
         source_top: source.1,
@@ -332,6 +358,59 @@ mod tests {
 
         assert!(mapping.is_empty());
         assert_eq!(mapping.output_id(), Some(output));
+    }
+
+    #[test]
+    fn a_piece_the_matrix_keeps_a_layer_off_draws_a_composition_without_it() {
+        // The owner, 2026-11-28: a name on one wall. The piece showing every
+        // layer keeps the whole composition; the one without the name takes
+        // the composition made for it, and a monitor on that wall takes that
+        // composition's bus rather than the whole show's.
+        let (mut show, output) = show_with_output();
+        let left = piece(
+            &mut show,
+            output,
+            RectPx::new(0, 0, 960, 1080),
+            RectPx::new(0, 0, 960, 1080),
+        );
+        let right = piece(
+            &mut show,
+            output,
+            RectPx::new(960, 0, 960, 1080),
+            RectPx::new(960, 0, 960, 1080),
+        );
+        let monitor = piece(
+            &mut show,
+            output,
+            RectPx::new(0, 0, 960, 540),
+            RectPx::new(0, 540, 960, 540),
+        );
+        if let Some(each) = show.pieces.iter_mut().find(|each| each.id == monitor) {
+            each.source = PieceSource::Bus { route: Route::A };
+        }
+        let mut name = ovs_types::config::Layer::new("Name", 1);
+        name.pieces = ovs_types::config::PieceRouting::Only {
+            pieces: vec![right],
+        };
+        show.layers = vec![ovs_types::config::Layer::new("Background", 0), name];
+
+        let mut mapping = OutputMapping::new();
+        mapping.build(&show, output, output_of(1920, 1080));
+        let texture_of = |id: PieceId| {
+            mapping
+                .pieces()
+                .iter()
+                .find(|mapped| mapped.piece_id == id)
+                .map(|mapped| mapped.texture)
+        };
+
+        assert_eq!(texture_of(left), Some(TextureRef::Routed(1)));
+        assert_eq!(texture_of(right), Some(TextureRef::Composition));
+        assert_eq!(
+            texture_of(monitor),
+            Some(TextureRef::RoutedBus(1, Route::A)),
+            "the monitor shows what its own composition's A has"
+        );
     }
 
     #[test]

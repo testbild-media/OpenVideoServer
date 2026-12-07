@@ -13,6 +13,7 @@ pub mod manifest;
 pub mod output;
 pub mod patch;
 pub mod piece;
+pub mod routing;
 pub mod show;
 pub mod slot;
 
@@ -37,6 +38,7 @@ pub use output::{
 };
 pub use patch::FixtureInstance;
 pub use piece::{Piece, PieceSource};
+pub use routing::{RoutingPlan, MAX_ROUTED_COMPOSITIONS};
 pub use show::{
     Composition, CrossfaderCurve, DmxProtocols, MasterConfig, Show, ShowSettings, SlotMoveError,
     StartupPolicy, MAX_BPM, MAX_SPEED_SCALE, MIN_BPM, MIN_SPEED_SCALE,

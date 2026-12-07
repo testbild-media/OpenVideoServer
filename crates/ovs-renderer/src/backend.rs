@@ -85,6 +85,11 @@ pub struct FrameRequest {
 /// be sampled by another, and a headless compositor has no image at all — and an
 /// enum says which combinations exist where a type test would only discover it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a few hundred bytes of handles, copied a few times a pass; boxing them would \
+              allocate on every call to `source` and stop this being Copy"
+)]
 pub enum CompositionSource {
     /// Nothing to sample. A compositor that draws nowhere.
     #[default]
@@ -103,7 +108,19 @@ pub enum CompositionSource {
         /// on a compositor that has not built its buses yet, in which case such
         /// a piece draws flat — the same thing it does before the first frame.
         buses: [Option<ash::vk::ImageView>; 3],
+        /// The compositions the routing matrix asks for beside the whole one,
+        /// first to last, and empty past the ones the compositor has made.
+        routed: [RoutedSource; ovs_types::config::MAX_ROUTED_COMPOSITIONS],
     },
+}
+
+/// One routed composition, as an output samples it: its picture and its buses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RoutedSource {
+    /// Its picture, which a piece the matrix gives it takes a rectangle of.
+    pub view: Option<ash::vk::ImageView>,
+    /// Its three buses, in `Route` order, for a piece that is a monitor.
+    pub buses: [Option<ash::vk::ImageView>; 3],
 }
 
 /// A physical or virtual output the renderer drives.

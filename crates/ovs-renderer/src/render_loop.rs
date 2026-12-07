@@ -15,7 +15,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ovs_types::config::Show;
+use ovs_types::config::{RoutingPlan, Show};
 use ovs_types::id::{MediaItemId, OutputId};
 use ovs_types::telemetry::OutputTelemetry;
 
@@ -213,6 +213,15 @@ pub struct RenderLoop {
     /// Composed once per pass and reused between them, so composing allocates
     /// nothing after the first few frames.
     scene: Scene,
+    /// Which compositions the routing matrix asks for, and which one each
+    /// piece takes its rectangle out of.
+    ///
+    /// Worked out once a pass, before the composition is drawn, and read by
+    /// the compositor and by every output's mapping in the same pass: a piece
+    /// and the composition it names have to be numbered from one reading of
+    /// the show, or a routing edit would put one frame of the wrong layers on
+    /// a wall.
+    routing: RoutingPlan,
     /// Decodes stills, on its own thread.
     loader: MediaLoader,
     /// What has a texture, what is on its way, and what could not be decoded.
@@ -398,6 +407,7 @@ impl RenderLoop {
             compositor,
             make_compositor,
             scene: Scene::new(),
+            routing: RoutingPlan::default(),
             loader,
             media: Residency::new(),
             playback: Playback::new(epoch, synthetic_video()),
@@ -983,6 +993,17 @@ impl RenderLoop {
             }
         }
 
+        // Which compositions the routing matrix asks for. After the scene is
+        // built, whichever way it was, because `Scene::compose` starts from
+        // empty; and before the composition is drawn, so this frame's pieces
+        // and this frame's compositions agree.
+        self.routing = state
+            .show
+            .as_deref()
+            .map(Show::routing_plan)
+            .unwrap_or_default();
+        self.scene.set_routing(&self.routing);
+
         let index = self.frame_index;
 
         // Freeze holds the visible output and nothing else.
@@ -1045,6 +1066,21 @@ impl RenderLoop {
                 Err(error) => tracing::warn!("the composition pass failed: {error}"),
             }
             self.timings.compose_us = micros_since(compose_began);
+
+            // A routed composition made by this pass is new to the outputs,
+            // which sample it through sets of their own. Bound before they
+            // present, so a piece routed to it shows it in this very frame.
+            // Recorded whether or not it bound, so a failure is said once
+            // rather than every frame.
+            let source = self.compositor.source();
+            for output in &mut self.outputs {
+                if output.bound != source {
+                    if let Err(error) = output.backend.bind_composition(source) {
+                        tracing::warn!("{error}");
+                    }
+                    output.bound = source;
+                }
+            }
         }
 
         self.update_streams(&state);
@@ -1883,7 +1919,9 @@ impl RenderLoop {
 
             match (show, configured) {
                 (Some(show), Some(output_id)) => {
-                    output.mapping.build(show, output_id, size);
+                    output
+                        .mapping
+                        .build_routed(show, &self.routing, output_id, size);
                     output.mapping.fill_scene(&mut output.pieces);
                     output.mapped = true;
                 }
