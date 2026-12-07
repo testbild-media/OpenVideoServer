@@ -89,6 +89,25 @@
 //! The change between the two is `reset_pool` in `vulkan/offscreen.rs`. A
 //! last figure higher than the first means a renderer built from this tree is
 //! keeping memory every frame again.
+//!
+//! # And routed compositions
+//!
+//! `--routed N` adds N compositions beside the whole one, each without one of
+//! the layers, as the routing matrix makes them for walls kept off a layer.
+//! Five 1080p layers uploading NV12 every frame, 2000 frames, on the dev
+//! machine's RTX 3060 Ti under Windows (driver 610.88, 2026-11-28); not yet
+//! measured on the reference server:
+//!
+//! | `--routed` | compose, mean | with `--effects ovs.tv_glitch` | first frame |
+//! |------------|---------------|--------------------------------|-------------|
+//! | 0          | 1070–1135 us  | 1438 us                        | 4590 us     |
+//! | 3          | 1439–1456 us  | 1684 us                        | 7270 us     |
+//! | 7          | 2108–2152 us  |                                | 14286 us    |
+//!
+//! About 100 to 150 us a composition a frame, and a chain is run once
+//! whatever number of them its layer is in. The worst frame of a run is the
+//! first, which makes each composition's images: a routing edit that needs a
+//! new one costs that frame a millisecond or so, once.
 
 fn main() -> std::process::ExitCode {
     measure::run()
@@ -107,7 +126,7 @@ mod measure {
     use ovs_types::id::LayerId;
 
     const USAGE: &str = "usage: ovs-upload-cost [--layers N] [--frames N] [--size WxH] \
-[--nv12] [--readback] [--upload-once] [--effects TYPE[,TYPE...]]";
+[--nv12] [--readback] [--upload-once] [--effects TYPE[,TYPE...]] [--routed N]";
 
     /// What a card's decoder hands back: 4:2:0, eight bits, Cb first.
     ///
@@ -131,6 +150,7 @@ mod measure {
         let mut upload_once = false;
         let mut nv12 = false;
         let mut chain: Vec<EffectInstance> = Vec::new();
+        let mut routed = 0usize;
 
         let mut args = std::env::args().skip(1);
         while let Some(argument) = args.next() {
@@ -165,6 +185,7 @@ mod measure {
                 "--readback" => readback = true,
                 "--upload-once" => upload_once = true,
                 "--nv12" => nv12 = true,
+                "--routed" => routed = parse(args.next().as_deref(), "--routed"),
                 "--help" | "-h" => {
                     println!("{USAGE}");
                     return ExitCode::SUCCESS;
@@ -243,6 +264,12 @@ mod measure {
                     .join(" then ")
             );
         }
+        if routed > 0 {
+            println!(
+                "{routed} routed composition(s) beside the whole one, each without one of the layers, \
+                 as walls the routing matrix keeps a layer off"
+            );
+        }
         println!(
             "{}",
             if readback {
@@ -299,7 +326,25 @@ mod measure {
             pictures.push((LayerId::new(), image));
         }
 
-        let scene = scene_of(pictures.iter().map(|(layer_id, _)| *layer_id), &chain);
+        let mut scene = scene_of(pictures.iter().map(|(layer_id, _)| *layer_id), &chain);
+        // Composition `n` has every layer but the `n`th, round the layers
+        // again if there are more compositions than layers. What a routed
+        // composition costs is drawing its layers into buses of its own, so
+        // a set one short of the whole is about the most one can cost.
+        let ids: Vec<LayerId> = pictures.iter().map(|(layer_id, _)| *layer_id).collect();
+        let plan = ovs_types::config::RoutingPlan {
+            compositions: (0..routed)
+                .map(|at| {
+                    ids.iter()
+                        .enumerate()
+                        .filter(|(index, _)| ids.len() < 2 || *index != at % ids.len())
+                        .map(|(_, id)| *id)
+                        .collect()
+                })
+                .collect(),
+            pieces: Vec::new(),
+        };
+        scene.set_routing(&plan);
 
         // What the render thread hands the compositor: a key and a picture per
         // layer, the pictures behind an `Arc` because several threads read them.
