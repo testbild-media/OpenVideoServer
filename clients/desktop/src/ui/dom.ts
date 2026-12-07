@@ -29,6 +29,25 @@ export function make<K extends keyof HTMLElementTagNameMap>(
   return node;
 }
 
+/**
+ * Whether somebody is typing into a box inside `container`.
+ *
+ * What a panel asks before it rebuilds itself while the library reloads under
+ * it: a box being typed into must not be taken away mid-word. **A box, not
+ * anything with the focus.** A button that has just been pressed holds the
+ * focus too, and asking whether anything inside had it swallowed the very
+ * redraw the press asked for — Delete never turned into "press again", and a
+ * folder's Rename never opened its box (owner, 2026-12-07: "kein delete, keine
+ * nachfrage ob wirklich löschen", folders could not be renamed).
+ */
+export function typingIn(container: HTMLElement): boolean {
+  const focused = document.activeElement;
+  return (
+    (focused instanceof HTMLInputElement || focused instanceof HTMLTextAreaElement) &&
+    container.contains(focused)
+  );
+}
+
 /** Builds a button that does one thing. */
 export function button(
   label: string,

@@ -50,7 +50,7 @@ import {
   stateLabel,
   usageLine,
 } from '../shared/media.js';
-import { button, element, make } from './dom.js';
+import { button, element, make, typingIn } from './dom.js';
 import { paintStrip } from './strip.js';
 
 /** What the media page needs from the rest of the window. */
@@ -301,7 +301,7 @@ export class MediaPanel {
     // an upload finished must not take the box away from somebody typing: the
     // tree is drawn again the moment the box closes, which is when what it
     // shows can be read anyway.
-    if (this.#naming !== null && this.#ui.folders.contains(document.activeElement)) {
+    if (this.#naming !== null && typingIn(this.#ui.folders)) {
       return;
     }
     const counts = countsByFolder(this.#library);
@@ -1096,7 +1096,7 @@ export class MediaPanel {
     // so a library reloading because an upload finished could rename a clip
     // to half of what somebody was typing. The box draws the panel again when
     // it closes.
-    if (this.#ui.detailFields.contains(document.activeElement)) {
+    if (typingIn(this.#ui.detailFields)) {
       return;
     }
     const item = this.#library.find((each) => each.id === this.#selected) ?? null;
